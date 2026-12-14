@@ -1,0 +1,45 @@
+name: FLOP Testnet recover channel
+
+on:
+  workflow_dispatch:
+    inputs:
+      channel:
+        description: "Channel id: 0x followed by 64 hex characters (copy it from the run log or from flopscan)"
+        required: true
+      send:
+        description: "true = send the refund call when the channel allows it, false = only read and report"
+        required: true
+        default: "true"
+        type: choice
+        options: ["true", "false"]
+
+permissions:
+  contents: read
+
+# Share the group with the spend workflow so that two runs never send a call for the same channel at the same time
+concurrency:
+  group: flop-spend
+  cancel-in-progress: false
+
+jobs:
+  recover:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Install polkadot-js libraries (versions at least 14 days old)
+        run: |
+          npm init -y >/dev/null
+          npm install --no-audit --no-fund --before="$(date -u -d '14 days ago' +%Y-%m-%d)" @polkadot/api @polkadot/keyring @polkadot/util-crypto
+
+      - name: Recover
+        env:
+          AGENT_WALLET_SEED: ${{ secrets.AGENT_WALLET_SEED }}
+          CHANNEL: ${{ inputs.channel }}
+          SEND: ${{ inputs.send }}
+        run: node recover.mjs
