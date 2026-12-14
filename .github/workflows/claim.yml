@@ -16,7 +16,7 @@ on:
         required: true
         default: "0"
       auto:
-        description: "true when started by a timer (applies the 23-hour rest and the stopped-issue rule)"
+        description: "true when started by a timer or the spend agent (applies the stopped-issue rule)"
         required: false
         default: "false"
 
@@ -56,10 +56,6 @@ jobs:
         run: |
           skip=false
           if [ "$GITHUB_EVENT_NAME" = "schedule" ] || [ "$AUTO" = "true" ]; then
-            sent=$(gh issue list --state all --search 'in:title "Testnet claim sent"' --limit 1 --json createdAt --jq '.[0].createdAt // empty')
-            if [ -n "$sent" ] && [ "$(date -u -d "$sent" +%s)" -gt "$(date -u -d '23 hours ago' +%s)" ]; then
-              skip=true
-            fi
             stopped=$(gh issue list --state open --search 'in:title "Testnet claim stopped"' --json number --jq length)
             if [ "$stopped" != "0" ]; then
               skip=true
