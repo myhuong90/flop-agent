@@ -1,10 +1,9 @@
-
 // FLOP Testnet agent: pay one independent miner for an inference session.
 // MAX_FLOP=all spends the whole free balance minus a fee-scaled reserve in one session.
 // v5 (after the Dec 4 runtime upgrade made channel opens expensive and variable):
 //  - reads the network fee of opening a channel before every paid session and skips when it is
 //    above MAX_OPEN_FEE (default 1.3 FLOP), because a failed open still pays the full fee
-//  - keeps a reserve of 1.5 x that fee (+0.2 FLOP) for the open and for refund calls
+//  - keeps 1 FLOP (RESERVE_FLOP) as gas for the open and for refund calls, or the open fee + 1.5 x the refund fee + 0.2 FLOP when that is more
 //  - never opens below the 3.5 FLOP minimum escrow
 //  - stops a run once more than BURN_MAX (default 3 FLOP) was lost to failed attempts
 //  - each run looks for up to three miners that recently settled payments on the explorer and only
@@ -12,7 +11,7 @@
 //  - remembers miners whose paid session failed and skips them for BAD_HOURS (default 6) hours
 //  - re-checks the miner's info-proof right before opening the channel
 //  - a dry run also prints the smallest escrow that miners recently settled
-//  - low-balance mode: when the balance cannot pay the normal 3.5 escrow, it spends everything except exactly 0.2 FLOP
+//  - low-balance mode: when the balance cannot pay the normal 3.5 escrow, it spends everything except the gas reserve
 //  - fails softly (exit 0) unless a channel has an unknown outcome (exit 1)
 import { readFileSync, writeFileSync } from "node:fs";
 import { randomBytes } from "node:crypto";
@@ -136,12 +135,33 @@ const MAX_FEE = parseFlop((process.env.MAX_OPEN_FEE || "1.3").trim()); // highes
 const MIN_ESCROW = parseFlop((process.env.MIN_ESCROW || "3.5").trim()); // the miners' minimum escrow
 const BURN_MAX = parseFlop((process.env.BURN_MAX || "3").trim()); // most FLOP a run may lose to failed attempts
 const REFUND_FEE_MIN = MAX_FEE + MAX_FEE / 4n; // free FLOP needed for one refund call
-const reserveFor = (fee) => ((fee === null ? MAX_FEE : fee) * 3n) / 2n + EXTRA_RESERVE; // 1.5 x the open fee + 0.2 FLOP
-// Low-balance mode: when the balance is too small for the normal escrow, spend everything except exactly 0.2 FLOP
+// FLOP that always stays in the wallet as gas: RESERVE_FLOP (default 1), or the open fee + 1.5 x the refund fee + 0.2 FLOP when that is more
+// The SDK refuses to open a channel above a 50x fee multiplier by default (maxFeeMultiplierRaw overrides it).
+// The chain itself caps the multiplier at 100x, so MAX_FEE_MULTIPLIER defaults to 100; MAX_OPEN_FEE still limits the real fee.
+const FEE_SCALE = typeof sdk.FEE_MULTIPLIER_SCALE === "bigint" ? sdk.FEE_MULTIPLIER_SCALE : 10n ** 18n;
+const MAX_MULT = Number(process.env.MAX_FEE_MULTIPLIER || 100);
+const FEE_CEIL_RAW = (BigInt(Math.round(MAX_MULT * 1000)) * FEE_SCALE) / 1000n;
+const multOf = async (api) => {
+  try {
+    const v = await api.query.transactionPayment.nextFeeMultiplier();
+    return Number(v.toBigInt() / 10n ** 15n) / 1000 * (Number(10n ** 18n) / Number(FEE_SCALE));
+  } catch { return null; }
+};
+const RESERVE_MIN = parseFlop((process.env.RESERVE_FLOP || "1").trim());
+// What a refund call costs (quoted before every open). The reserve must cover the open fee plus RECOVERY_SAFETY (default 1.5) times this.
+// If a refund still costs more than what is left, the escrow stays locked and the recover workflow can run later, when fees are lower.
+let REC_FEE = 0n;
+const SAFETY_X100 = BigInt(Math.round(Number(process.env.RECOVERY_SAFETY || 1.5) * 100));
+const reserveFor = (fee) => {
+  const open = fee === null ? MAX_FEE : fee;
+  const rec = REC_FEE > open ? REC_FEE : open; // never assume the refund is cheaper than the open
+  const byFee = open + (rec * SAFETY_X100) / 100n + EXTRA_RESERVE;
+  return byFee > RESERVE_MIN ? byFee : RESERVE_MIN;
+};
+// Low-balance mode: when the balance is too small for the normal escrow, spend everything except the gas reserve (1 FLOP by default)
 // By default it starts as soon as the free balance cannot pay the normal escrow plus the fee reserve;
 // set LOW_BALANCE_BELOW (for example 1) to use a fixed limit instead.
 const LOW_BELOW = process.env.LOW_BALANCE_BELOW ? parseFlop(process.env.LOW_BALANCE_BELOW.trim()) : null;
-const LOW_RESERVE = parseFlop("0.2");
 const LOW_MIN = parseFlop((process.env.LOW_MIN_ESCROW || "0.8").trim()); // smallest escrow worth opening in this mode
 
 async function connect() {
@@ -179,6 +199,26 @@ async function freeOf(api, address) {
 
 // The network fee of opening a channel right now, estimated from the runtime for the same call
 // the SDK uses (computeChannel.forceOpen). Returns null when it cannot be read.
+// Fee of the refund calls, quoted with a dummy channel id (the fee depends on the call, not on the id). 0n if it cannot be read.
+// Only the two calls that give the escrow back count: expireForceOpen (no acknowledgement) and timeout (an open channel that ran out).
+// finalize is quoted for the log only: it belongs to a channel that is settling, and it may be much heavier.
+let REC_NOTE = "";
+async function refundFee(api, pair) {
+  let best = 0n;
+  const parts = [];
+  for (const call of ["expireForceOpen", "timeout", "finalize"]) {
+    try {
+      const fn = api.tx.computeChannel && api.tx.computeChannel[call];
+      if (!fn) continue;
+      const f = (await fn("0x" + "00".repeat(32)).paymentInfo(pair)).partialFee.toBigInt();
+      parts.push(`${call} ${fmt(f)}`);
+      if (call !== "finalize" && f > best) best = f;
+    } catch {}
+  }
+  REC_NOTE = parts.join(", ");
+  return best;
+}
+
 async function openFee(api, pair) {
   try {
     const call = api.tx.computeChannel && api.tx.computeChannel.forceOpen;
@@ -226,14 +266,20 @@ async function selfRecover(pair, channelHex) {
       }
       if (!a.tx.computeChannel || !a.tx.computeChannel[call]) { await a.disconnect(); return "failed"; }
       const free = await freeOf(a, pair.address);
-      if (free < REFUND_FEE_MIN) {
-        console.log(`not enough free FLOP for the refund fee (have ${fmt(free)}, need about ${fmt(REFUND_FEE_MIN)})`);
+      const tx = a.tx.computeChannel[call](id);
+      let need = REFUND_FEE_MIN; // used only when the fee of this call cannot be estimated
+      try {
+        const fee = (await tx.paymentInfo(pair)).partialFee.toBigInt();
+        need = fee + fee / 4n;
+      } catch {}
+      if (free < need) {
+        console.log(`not enough free FLOP for the refund fee (have ${fmt(free)}, need about ${fmt(need)})`);
         await a.disconnect();
         return "failed";
       }
       await Promise.race([
         new Promise((resolve, reject) => {
-          a.tx.computeChannel[call](id).signAndSend(pair, ({ status, dispatchError }) => {
+          tx.signAndSend(pair, ({ status, dispatchError }) => {
             if (dispatchError) {
               let msg = String(dispatchError);
               if (dispatchError.isModule) {
@@ -448,6 +494,7 @@ async function runOne(api, pair, c, esc, label) {
         maxFlop: esc,
         via: "force",
         maxDurationSeconds: 1200,
+        maxFeeMultiplierRaw: FEE_CEIL_RAW,
         onPrepared: async (intent) => {
           preparedId = idHex(intent.channelId);
           console.log(`${label} channel prepared ${el()}:`, preparedId);
@@ -537,6 +584,8 @@ async function main() {
   // 1) the fee rule: skip when opening a channel costs more than the limit
   const fee0 = await openFee(api, pair);
   console.log(`network open fee now: ${fee0 === null ? "unknown" : fmt(fee0) + " FLOP"} (limit ${fmt(MAX_FEE)} FLOP)`);
+  REC_FEE = await refundFee(api, pair);
+  console.log(`refund call fee now: ${REC_FEE === 0n ? "unknown (the open fee is used instead)" : fmt(REC_FEE) + " FLOP"} [${REC_NOTE}]; gas reserve: ${fmt(reserveFor(fee0))} FLOP`);
   if (fee0 === null) soft("cannot read the network open fee, so nothing is paid (the fee limit cannot be checked)");
   const feeOk = fee0 <= MAX_FEE;
   if (!feeOk) {
@@ -548,15 +597,15 @@ async function main() {
   const free0 = await freeOf(api, pair.address);
   const lowMode = isLow(free0, fee0);
   const needEscrow = lowMode ? LOW_MIN : normalNeed;
-  const reserve0 = lowMode ? LOW_RESERVE : reserveFor(fee0);
-  if (lowMode) console.log(`LOW-BALANCE MODE: free FLOP is too small for the normal escrow; everything except ${fmt(LOW_RESERVE)} FLOP goes into escrow`);
+  const reserve0 = reserveFor(fee0);
+  if (lowMode) console.log(`LOW-BALANCE MODE: free FLOP is too small for the normal escrow; everything except ${fmt(reserve0)} FLOP goes into escrow`);
   console.log(`free FLOP: ${fmt(free0)} (reserve for fees: ${fmt(reserve0)})`);
   const needTotal = needEscrow + reserve0;
   console.log(`CHECK: free ${fmt(free0)} FLOP; a session needs at least ${fmt(needTotal)} FLOP (escrow ${fmt(needEscrow)} + fee reserve ${fmt(reserve0)}); ${free0 >= needTotal ? "balance is enough" : "short by " + fmt(needTotal - free0) + " FLOP"}`);
   let escrow;
   const shortReasons = [];
   const short = (m) => { if (SEND) soft(m); console.log("CHECK: " + m); shortReasons.push(m); };
-  if (lowMode && fee0 > LOW_RESERVE) short(`low-balance mode: the open fee ${fmt(fee0)} FLOP is above the ${fmt(LOW_RESERVE)} FLOP that stays in the wallet`);
+  if (lowMode && fee0 * 2n > reserve0) short(`low-balance mode: the open fee ${fmt(fee0)} FLOP is more than half of the ${fmt(reserve0)} FLOP that stays in the wallet`);
   if (ALL || lowMode) {
     const spendable = free0 > reserve0 ? free0 - reserve0 : 0n;
     if (spendable < needEscrow) short(`not enough free FLOP to spend (need an escrow of at least ${fmt(needEscrow)} above the fee reserve ${fmt(reserve0)})`);
@@ -659,6 +708,7 @@ async function main() {
 
     // the fee changes within minutes: read it again right before opening
     const fee = await openFee(api, pair);
+    REC_FEE = await refundFee(api, pair);
     if (fee === null) soft("cannot read the network open fee, so nothing is paid");
     if (fee > MAX_FEE) soft(`network open fee ${fmt(fee)} FLOP rose above the limit ${fmt(MAX_FEE)} FLOP; skipping`);
 
@@ -678,8 +728,8 @@ async function main() {
     }
     const lowNow = isLow(free, fee);
     const needNow = lowNow ? LOW_MIN : normalNeed;
-    if (lowNow && fee > LOW_RESERVE) soft(`low-balance mode: the open fee ${fmt(fee)} FLOP is above the ${fmt(LOW_RESERVE)} FLOP that stays in the wallet; skipping`);
-    const reserve = lowNow ? LOW_RESERVE : reserveFor(fee);
+    const reserve = reserveFor(fee);
+    if (lowNow && fee * 2n > reserve) soft(`low-balance mode: the open fee ${fmt(fee)} FLOP is more than half of the ${fmt(reserve)} FLOP that stays in the wallet; skipping`);
     let esc = escrow;
     if (ALL || lowNow) {
       esc = free > reserve ? free - reserve : 0n;
@@ -695,6 +745,8 @@ async function main() {
 
     tries++;
     console.log(`miner ${tries} of ${MAX_TRIES}: ${c.miner.slice(0, 8)}... at ${new URL(c.endpoint).hostname} (model ${c.slug}); open fee ${fmt(fee)} FLOP; escrow ${fmt(esc)} FLOP`);
+    const multNow = await multOf(api);
+    if (multNow !== null) console.log(`fee multiplier now: ${multNow.toFixed(1)}x (ceiling ${MAX_MULT}x)`);
     const m = await runOne(api, pair, c, esc, "main");
     if (m.ok) {
       if (m.verifiedSecs != null && m.verifiedSecs > SLOW_SECS) {
@@ -713,7 +765,8 @@ async function main() {
     if (m.noBlame) {
       console.log("not remembering this miner as failed");
     } else {
-      const slow = (m.verifiedSecs != null && m.verifiedSecs > SLOW_SECS) || /acknowledg/i.test(String(m.msg || ""));
+      const stormy = multNow !== null && multNow > 50; // many miners sign no offers above 50x, so a missing acknowledgement may not be their fault
+      const slow = !stormy && ((m.verifiedSecs != null && m.verifiedSecs > SLOW_SECS) || /acknowledg/i.test(String(m.msg || "")));
       markBad(c, slow ? "slow" : "fail", m.verifiedSecs);
       console.log(slow
         ? `remembering ${c.miner.slice(0, 8)}... as slow (no acknowledgement or too late) for ${SLOW_MS / 86400000} days`
