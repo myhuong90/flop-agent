@@ -520,7 +520,22 @@ async function runOne(api, pair, c, esc, label) {
       rejectedTx = null;
       return { ok: false, msg, noBlame: true };
     }
-    if (msg === "session timeout") stop(`open outcome unknown; session timed out${preparedId ? " (channel " + preparedId + ")" : " before a channel was prepared"}; not retrying. Check the explorer before running again.`);
+    if (msg === "session timeout") {
+      // 28 minutes without an end: read the channel and refund it here, then go on with the next miner.
+      if (!preparedId) stop("open outcome unknown; the session timed out before a channel was prepared; not retrying. Check the explorer before running again.");
+      const cid = "0x" + preparedId.replace(/^0x/, "");
+      console.log(`session timed out; checking channel ${cid} and refunding it when it is still open...`);
+      const st = await channelName(cid);
+      console.log("channel state:", st === null ? "unreadable" : st);
+      const r = st === "none" || (st && /Closed|Settled/i.test(st)) ? "gone" : await selfRecover(pair, cid);
+      if (r === "failed") stop(`open outcome unknown; the session timed out and the channel could not be checked or refunded (channel ${cid}); escrow may still be locked. The recover workflow takes over.`);
+      console.log("channel check result:", r);
+      if (r === "gone" && verified) {
+        console.log("the channel is closed and the reply was verified, so the session counts as paid");
+        return { ok: true, verifiedSecs, result: { channelId: cid, settleTx: "(settled after a timeout)", reply: "(reply verified before the timeout)" } };
+      }
+      return { ok: false, msg, verifiedSecs };
+    }
     if (/outcome unknown/i.test(msg)) {
       // The connection may simply have dropped. Read the channel on a fresh connection instead of giving up.
       const m = String(e?.message || e).match(/0x[0-9a-fA-F]{64}/);
