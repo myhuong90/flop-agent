@@ -1,40 +1,119 @@
 name: FLOP Testnet recover channel
 
 on:
+  schedule:
+    - cron: "40 */3 * * *"
   workflow_dispatch:
     inputs:
-      channel_id:
-        description: "Channel id (64 hex characters, with or without 0x)"
-        required: true
+      channel:
+        description: "Channel id: 0x followed by 64 hex characters. Empty = every channel named in an open 'Testnet spend stopped' issue"
+        required: false
+        default: ""
       send:
-        description: "false = only read the channel state, true = send the recovery call"
+        description: "true = send the refund call when the channel allows it, false = only read and report"
         required: true
-        default: "false"
+        default: "true"
         type: choice
-        options: ["false", "true"]
+        options: ["true", "false"]
+      auto:
+        description: "true when started by the spend run (the run keeps its channel ids from the issue)"
+        required: false
+        default: "false"
 
 permissions:
   contents: read
+  issues: write
+  actions: write
+
+# Share the group with the spend workflow so that two runs never send a call for the same channel at the same time
+concurrency:
+  group: flop-spend
+  cancel-in-progress: false
 
 jobs:
   recover:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 150
     steps:
       - uses: actions/checkout@v4
 
+      - name: Find the channels to recover
+        id: find
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CHANNEL_IN: ${{ inputs.channel }}
+        run: |
+          list=""
+          if [ -n "$CHANNEL_IN" ]; then
+            list=$(printf '%s' "$CHANNEL_IN" | tr 'A-FX' 'a-fx' | grep -oE '0x[0-9a-f]{64}' | sort -u | tr '\n' ' ')
+          else
+            list=$(gh issue list --state open --search 'in:title "Testnet spend stopped"' --json body --jq '.[].body' | tr 'A-FX' 'a-fx' | grep -oE '0x[0-9a-f]{64}' | sort -u | tr '\n' ' ')
+          fi
+          if [ -z "$list" ]; then
+            echo "nothing to recover"
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "channels: $list"
+            echo "skip=false" >> "$GITHUB_OUTPUT"
+            echo "list=$list" >> "$GITHUB_OUTPUT"
+          fi
+
       - uses: actions/setup-node@v4
+        if: steps.find.outputs.skip != 'true'
         with:
           node-version: "22"
 
-      - name: Install polkadot-js libraries
+      - name: Install polkadot-js libraries (versions at least 14 days old)
+        if: steps.find.outputs.skip != 'true'
         run: |
           npm init -y >/dev/null
-          npm install --no-audit --no-fund @polkadot/api @polkadot/keyring @polkadot/util-crypto
+          npm install --no-audit --no-fund --before="$(date -u -d '14 days ago' +%Y-%m-%d)" @polkadot/api @polkadot/keyring @polkadot/util-crypto
 
-      - name: Recover
+      - name: Recover, then let spending resume
+        if: steps.find.outputs.skip != 'true'
         env:
           AGENT_WALLET_SEED: ${{ secrets.AGENT_WALLET_SEED }}
-          CHANNEL_ID: ${{ inputs.channel_id }}
-          SEND: ${{ inputs.send }}
-        run: node recover.mjs
+          LIST: ${{ steps.find.outputs.list }}
+          SEND: ${{ inputs.send || 'true' }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set +e
+          cleared=""
+          notcleared=0
+          for ch in $LIST; do
+            echo "=== channel $ch"
+            CHANNEL="$ch" node recover.mjs 2>&1 | tee out.txt
+            code=${PIPESTATUS[0]}
+            if [ "$code" = "0" ] && grep -qE '^RECOVERED:|^CHANNEL ALREADY CLOSED|^CHANNEL NOT FOUND' out.txt; then
+              cleared="$cleared $ch"
+            else
+              notcleared=1
+            fi
+          done
+          echo "cleared:${cleared:- none}"
+
+          if [ "$SEND" = "true" ] && [ -n "$cleared" ]; then
+            # close the stopped issues whose channel is cleared
+            for n in $(gh issue list --state open --search 'in:title "Testnet spend stopped"' --json number --jq '.[].number'); do
+              body=$(gh issue view "$n" --json body --jq .body | tr 'A-FX' 'a-fx')
+              for ch in $cleared; do
+                if printf '%s' "$body" | grep -q "$ch"; then
+                  gh issue close "$n" --comment "Channel $ch is cleared (refunded, settled or not on chain), so spending may resume."
+                  break
+                fi
+              done
+            done
+            left=$(gh issue list --state open --search 'in:title "Testnet spend stopped"' --json number --jq length)
+            if [ "$left" = "0" ]; then
+              echo "no stopped issue is left: starting the spend workflow"
+              gh workflow run spend.yml -f send=true -f max_flop=all -f auto=true
+            else
+              echo "$left stopped issue(s) remain (another channel or no channel id); not starting the spend workflow"
+            fi
+          fi
+
+          # a manual run that did not clear its channel is shown as failed; scheduled and automatic runs try again later
+          if [ "$notcleared" = "1" ] && [ "$GITHUB_EVENT_NAME" = "workflow_dispatch" ] && [ "${{ inputs.auto }}" != "true" ]; then
+            exit 1
+          fi
+          exit 0
