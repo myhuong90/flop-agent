@@ -37,7 +37,7 @@ concurrency:
 jobs:
   claim:
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
 
@@ -86,9 +86,13 @@ jobs:
             fi
             if [ "$skip" = "false" ] && [ "$GITHUB_EVENT_NAME" = "schedule" ]; then
               # the timer only claims when the faucet serves grants
-              status=$(curl -fsS -m 20 -A flop-testnet-agent/1.0 https://faucet.flop.network/limits 2>/dev/null | jq -r '.faucet.status // empty' 2>/dev/null || true)
-              if [ -n "$status" ] && [ "$status" != "open" ]; then
+              lim=$(curl -fsS -m 20 -A flop-testnet-agent/1.0 https://faucet.flop.network/limits 2>/dev/null || true)
+              status=$(jq -r '.faucet.status // empty' <<< "$lim" 2>/dev/null || true)
+              nextfree=$(jq -r '.faucet.dailyCap.nextFreeAt // empty' <<< "$lim" 2>/dev/null || true)
+              if [ -n "$status" ] && [ "$status" != "open" ] && [ "$status" != "low_balance" ]; then
                 skip=true; reason="the faucet status is $status"
+              elif [ -n "$nextfree" ] && [ "$(date -u -d "$nextfree" +%s 2>/dev/null || echo 0)" -gt "$(date +%s)" ]; then
+                skip=true; reason="the shared daily cap is used up until $nextfree"
               fi
             fi
             if [ "$skip" = "false" ] && [ "$GITHUB_EVENT_NAME" = "schedule" ]; then
@@ -124,6 +128,7 @@ jobs:
 
       - name: Run claim
         if: steps.gate.outputs.skip != 'true'
+        timeout-minutes: 12
         env:
           AGENT_WALLET_SEED: ${{ secrets.AGENT_WALLET_SEED }}
           AUTO: ${{ inputs.auto }}
@@ -135,21 +140,11 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set +e
-          if [ "$GITHUB_EVENT_NAME" = "schedule" ] || [ "$AUTO" = "true" ]; then
-            lim=$(curl -fsS -A flop-testnet-agent/1.0 https://faucet.flop.network/limits)
-            next=$(jq -r '.faucet.dailyCap.nextFreeAt // empty' <<< "$lim")
-            if [ -n "$next" ]; then
-              secs=$(( $(date -u -d "$next" +%s) - $(date +%s) ))
-              long=$(gh run list --workflow claim.yml --limit 50 --json createdAt,updatedAt --jq '[.[] | select(((.createdAt|fromdateiso8601) > (now-86400)) and ((.updatedAt|fromdateiso8601) - (.createdAt|fromdateiso8601) > 600))] | length')
-              echo "next free in ${secs}s, long runs in last 24h: ${long:-0}"
-              if [ "$secs" -gt 0 ] && [ "$secs" -le 1200 ] && [ "${long:-0}" = "0" ]; then
-                if [ "$secs" -gt 25 ]; then sleep $((secs - 20)); fi
-                if [ "${WAIT_MIN:-0}" -lt 10 ]; then WAIT_MIN=10; fi
-              fi
-            fi
-          fi
           export NONCE="$(date +%s%3N)"
+          # one run never waits more than a few minutes: the hourly check tries again when the faucet is ready
+          budget_end=$(( $(date +%s) + ${CLAIM_BUDGET_MIN:-8} * 60 ))
           end=$(( $(date +%s) + ${WAIT_MIN:-0} * 60 ))
+          if [ "$end" -gt "$budget_end" ]; then end=$budget_end; fi
           attempt=1
           lag=0
           while true; do
@@ -157,8 +152,9 @@ jobs:
             code=${PIPESTATUS[0]}
             if [ "$code" = "0" ]; then break; fi
             if grep -q 'agent_daily_cap' out.txt; then break; fi
+            if grep -q 'CLAIM BUSY BUDGET SPENT' out.txt; then break; fi
             # right after a spend the faucet's indexer may not have seen it yet: wait a little and ask again (new nonce)
-            if grep -q 'agent_spend_missing' out.txt && [ "$AUTO" = "true" ] && [ "$lag" -lt 4 ]; then
+            if grep -q 'agent_spend_missing' out.txt && [ "$AUTO" = "true" ] && [ "$lag" -lt 4 ] && [ "$(date +%s)" -lt "$budget_end" ]; then
               lag=$((lag+1))
               echo "the faucet has not seen the spend yet; waiting 45s (try $lag of 4)"
               sleep 45
@@ -172,7 +168,7 @@ jobs:
             fi
             if grep -qE 'fetch failed|^HTTP 5|is not Testnet|does not match' out.txt; then
               attempt=$((attempt+1))
-              if [ "$attempt" -le 4 ]; then sleep 90; continue; fi
+              if [ "$attempt" -le 2 ] && [ "$(date +%s)" -lt "$budget_end" ]; then sleep 45; continue; fi
             fi
             break
           done
