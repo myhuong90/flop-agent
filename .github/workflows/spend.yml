@@ -159,14 +159,14 @@ jobs:
             for n in $(gh issue list --state open --search 'in:title "Testnet claim stopped"' --json number --jq '.[].number'); do
               gh issue close "$n" --comment "A paid session settled, so the agent may claim again."
             done
-            # hand over to the claim agent at once; it keeps polling for up to 5 minutes while the faucet's indexer catches up
-            limit="${MAX_CHAIN_PER_DAY:-30}"
+            # keep spending: start the next session at once; it ends with "not enough free FLOP", and only then the claim agent refills the wallet
+            limit="${MAX_CHAIN_PER_DAY:-100}"
             since=$(date -u -d '24 hours ago' +%Y-%m-%dT%H:%M:%SZ)
             today=$(gh issue list --state all --search "in:title \"Testnet spend sent\" created:>=$since" --limit 100 --json number --jq length)
             if [ "${today:-0}" -gt "$limit" ]; then
-              echo "chain limit reached ($today spends in 24 hours, limit $limit); the claim agent will run on its own schedule"
+              echo "chain limit reached ($today spends in 24 hours, limit $limit); the next run starts on its own schedule"
             else
-              gh workflow run claim.yml -f send=true -f auto=true -f wait_minutes=5
+              gh workflow run spend.yml -f send=true -f auto=true -f max_flop=all
             fi
             exit 0
           fi
@@ -181,7 +181,8 @@ jobs:
           fi
 
           if [ "$nofunds" = "1" ]; then
-            echo "Not enough free FLOP right now (the balance must cover the minimum escrow plus the fee reserve). Waiting for the next faucet grant."
+            echo "Not enough free FLOP left (the balance must cover the minimum escrow plus the fee reserve). Asking the claim agent for the next faucet grant."
+            gh workflow run claim.yml -f send=true -f auto=true -f wait_minutes=5
             exit 0
           fi
 
