@@ -87,10 +87,10 @@ const PROMPTS = [
 ];
 // The new voucher rule counts the input the miner reads too, so each session sends a big data table (about 16 thousand tokens)
 // and asks for an analysis. TABLE_CHARS sets the size of the table in characters. Qwen reads every digit as its own token, so a
-// table of numbers costs about 1.7 characters per token: 40000 characters is about 23 thousand tokens, inside a 32 thousand context.
+// table of numbers costs about 1.7 characters per token: 30000 characters is about 18 thousand tokens, inside a 32 thousand context.
 // After a session that got no answer the next table is half as big (tableScale), in case the table was too big for that miner.
 let tableScale = 1;
-const TABLE_CHARS = Math.max(2000, Math.floor(Number(process.env.TABLE_CHARS || 40000)));
+const TABLE_CHARS = Math.max(2000, Math.floor(Number(process.env.TABLE_CHARS || 30000)));
 const buildTable = () => {
   const regions = ["North", "South", "East", "West", "Central"];
   const items = ["widget", "gadget", "sprocket", "gizmo", "bracket", "valve", "sensor", "cable"];
