@@ -156,6 +156,10 @@ jobs:
 
           if [ "$success" = "1" ]; then
             gh issue create --title "Testnet spend sent" --body "A paid session settled (escrow ceiling: $MAX_FLOP). See the run log: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+            # channels left for the recover workflow (the refund must wait for the chain): start recover for each, once
+            for ch in $(grep '^UNRESOLVED CHANNELS:' out.txt | grep -oE '0x[0-9a-fA-F]{64}' | tr 'A-FX' 'a-fx' | sort -u); do
+              gh workflow run recover.yml -f channel="$ch" -f send=true -f auto=true
+            done
             for n in $(gh issue list --state open --search 'in:title "Testnet claim stopped"' --json number --jq '.[].number'); do
               gh issue close "$n" --comment "A paid session settled, so the agent may claim again."
             done
