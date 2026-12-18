@@ -99,7 +99,7 @@ jobs:
           restore-keys: |
             bad-miners-
 
-      - name: Spend one session (escrow set by the miner, capped; up to two tries, then stop)
+      - name: Spend one session (escrow set by the miner, capped; up to three miners, then stop)
         if: steps.gate.outputs.skip != 'true'
         env:
           AGENT_WALLET_SEED: ${{ secrets.AGENT_WALLET_SEED }}
@@ -186,7 +186,23 @@ jobs:
             exit 0
           fi
 
-          echo "No session settled in this run (network fee above the limit, or miners busy or offline). Nothing was lost beyond failed-attempt fees; the next run will try again."
+          echo "No session settled in this run (network fee above the limit, or miners busy or offline). Nothing was lost beyond failed-attempt fees."
+          # start the next run at once instead of waiting for the 3-hour timer (the new run waits in the queue until this one ends)
+          if grep -q 'fee burn limit reached' out.txt; then
+            echo "daily fee burn limit reached: not starting another run now; the timer will start the next one"
+            exit 0
+          fi
+          recent=$(gh run list --workflow spend.yml --limit 100 --json createdAt --jq '[.[] | select((.createdAt|fromdateiso8601) > (now-7200))] | length')
+          if [ "${recent:-0}" -gt 20 ]; then
+            echo "already ${recent} spend runs in the last 2 hours: not starting another one now; the timer will start the next one"
+            exit 0
+          fi
+          # when the network fee is the problem, wait before trying again: a new run now would only meet the same fee
+          if grep -qE 'fee multiplier is above the ceiling|cannot read the network open fee|above the limit' out.txt; then
+            echo "network fee too high: waiting 10 minutes before the next run"
+            sleep 600
+          fi
+          gh workflow run spend.yml -f send=true -f auto=true -f max_flop=all
           exit 0
 
       - name: Save the failed-miner list (also when the run failed or was cancelled)
