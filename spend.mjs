@@ -1,5 +1,8 @@
 // FLOP Testnet agent: pay one independent miner for an inference session.
 // MAX_FLOP=all spends the whole free balance minus a fee-scaled reserve in one session.
+// v6: 2 miners per run (MAX_ATTEMPTS 2), always the largest model first; 420 s to wait for a reply; after a verified reply
+//     and a dropped connection 480 s to reconnect and settle; channels left by failed sessions are refunded inside this run
+//     (waiting for the chain as long as needed); a refund that fails is handed to the recover workflow (exit 0, UNRESOLVED CHANNELS)
 // v5 (after the Dec 4 runtime upgrade made channel opens expensive and variable):
 //  - reads the network fee of opening a channel before every paid session and skips when it is
 //    above MAX_OPEN_FEE (default 1.3 FLOP), because a failed open still pays the full fee
@@ -14,6 +17,8 @@
 //  - low-balance mode: when the balance cannot pay the normal 3.5 escrow, it spends everything except the gas reserve
 //  - a dropped connection: wait 120 s for that miner (watching the channel), then leave the channel for one refund at the end of the round
 //  - end-of-round refund does not wait more than REFUND_MAX_WAIT_SEC (60) for the chain: a channel that must wait longer goes to the recover workflow
+//  - miner search: up to 1200 candidates, all ranked miners get their model checked (PROOF_POOL 400), the whole list is sorted by model size,
+//    big models (>= BIG_MODEL_B, 30) get PATIENCE_BIG_SEC (300) before being left and are banned only for hours, not days
 //  - fails softly (exit 0) unless a channel has an unknown outcome (exit 1)
 import { readFileSync, writeFileSync } from "node:fs";
 import { randomBytes } from "node:crypto";
@@ -40,15 +45,22 @@ const MAX_DURATION_SEC = Number(process.env.MAX_DURATION_SEC || 1200);
 // PATIENCE_SEC (or without settlement SETTLE_PATIENCE_SEC after the reply) is left, not waited for: the next one starts at once, and
 // the left channels are refunded at the end of the round and the refunded FLOP is spent in the next round. PATIENCE_SEC=0: wait as before.
 const SPLIT_SESSIONS = Math.max(1, Math.floor(Number(process.env.SPLIT_SESSIONS || 1)));
-const PATIENCE_MS = Number(process.env.PATIENCE_SEC === undefined || process.env.PATIENCE_SEC === "" ? 180 : process.env.PATIENCE_SEC) * 1000;
-const SETTLE_MS = Number(process.env.SETTLE_PATIENCE_SEC || 90) * 1000;
+const PATIENCE_MS = Number(process.env.PATIENCE_SEC === undefined || process.env.PATIENCE_SEC === "" ? 420 : process.env.PATIENCE_SEC) * 1000;
+const SETTLE_MS = Number(process.env.SETTLE_PATIENCE_SEC || 480) * 1000;
 const SPLIT_ROUNDS = 3;
 // A refund that must wait for the chain (e.g. PendingAck: expireForceOpen is refused before its deadline block) is NOT waited for at the end
 // of a round when it would take longer than this many seconds: the channel is handed to the recover workflow instead. 0 = wait as before.
-const REFUND_MAX_WAIT_S = Number(process.env.REFUND_MAX_WAIT_SEC || 60);
-const DROP_WAIT_MS = 120 * 1000; // a miner whose connection dropped is waited for this long, then its channel is left for the refund at the end of the round
+const REFUND_MAX_WAIT_S = Number(process.env.REFUND_MAX_WAIT_SEC || 0);
+// Model size in billions of parameters from its slug (qwen3-32b -> 32), 0 when unknown.
+const modelSize = (slug) => { const m = String(slug || "").match(/(\d+(?:\.\d+)?)\s*b\b/i); return m ? Number(m[1]) : 0; };
+// Big models read a long table slower, so they get more time before the session is left, and a miner that is late is not banned for days.
+const BIG_MODEL_B = Number(process.env.BIG_MODEL_B || 30);
+const PATIENCE_BIG_MS = Number(process.env.PATIENCE_BIG_SEC || 420) * 1000;
+const SHAKY_BELOW = Number(process.env.SHAKY_BELOW || 0.4); // success ratio under this = tried last (was 0.6)
+const DROP_WAIT_MS = Number(process.env.DROP_WAIT_SEC || 480) * 1000; // reply already verified, then the connection dropped: wait this long to reconnect and settle, else skip to the next session
+const DROP_WAIT_NOREPLY_MS = 120 * 1000; // connection dropped before any verified reply: short wait only
 const SESSION_TIMEOUT_MS = Math.min(28 * 60 * 1000, (MAX_DURATION_SEC + 180) * 1000); // give up on one paid session
-const MAX_TRIES = 3; // miners tried in one session (one run of this script)
+const MAX_TRIES = 2; // miners tried in one session (one run of this script)
 const BUDGET_MS = Number(process.env.BUDGET_MIN || 30) * 60 * 1000; // do not start a new miner after this long
 const T0 = Date.now();
 
@@ -403,7 +415,7 @@ function discover() {
     else if (addrs.length === 1) urls.forEach((u) => add(addrs[0], u));
     else if (urls.length === 1) addrs.forEach((a) => add(a, urls[0]));
   }
-  return [...pairs.values()].slice(0, 400);
+  return [...pairs.values()].slice(0, 1200);
 }
 
 async function pool(items, n, fn) {
@@ -608,12 +620,13 @@ async function runOne(api, pair, c, esc, label, opts = {}) {
       // The connection dropped: wait for THIS miner for up to DROP_WAIT_MS (120 s) and watch the channel (it may settle by itself).
       // Do not skip to the next miner at once and do not call the refund here; a channel still open after the wait is left for the
       // single refund at the end of the round.
-      console.log(`outcome unknown${verified ? " (reply already verified)" : ""}; waiting up to ${DROP_WAIT_MS / 1000}s for channel ${cid} to settle on a fresh connection...`);
+      const dropWaitMs = verified ? DROP_WAIT_MS : DROP_WAIT_NOREPLY_MS;
+      console.log(`outcome unknown${verified ? " (reply already verified)" : ""}; waiting up to ${dropWaitMs / 1000}s for channel ${cid} to settle on a fresh connection...`);
       let state = null;
       const dropStart = Date.now();
       let k = 0;
-      while (Date.now() - dropStart < DROP_WAIT_MS) {
-        await sleep(Math.min(20000, Math.max(1000, DROP_WAIT_MS - (Date.now() - dropStart))));
+      while (Date.now() - dropStart < dropWaitMs) {
+        await sleep(Math.min(20000, Math.max(1000, dropWaitMs - (Date.now() - dropStart))));
         state = await channelName(cid);
         k++;
         console.log(`channel state check ${k} [+${Math.round((Date.now() - dropStart) / 1000)}s]:`, state === null ? "unreadable" : state);
@@ -622,7 +635,7 @@ async function runOne(api, pair, c, esc, label, opts = {}) {
       let r;
       if (state === "none" || (state && /Closed|Settled/i.test(state))) r = "gone";
       else if (opts.defer) {
-        console.log(`${label} channel ${cid} is still not closed after ${DROP_WAIT_MS / 1000}s; it is left for the single refund at the end of the round`);
+        console.log(`${label} channel ${cid} is still not closed after ${dropWaitMs / 1000}s; skipping to the next session, the channel is refunded at the end of the run`);
         return { ok: false, deferred: true, cid, verified, verifiedSecs, msg };
       }
       else r = await selfRecover(pair, cid);
@@ -737,7 +750,7 @@ async function main() {
     console.log("candidate pairs found in public issues:", found.length);
     const fresh = (c) => c.ageMin <= 30 && c.ratio >= 0.8;
     // a) miners that recently settled payments on the explorer
-    const rankAllRaw = (await pool(found, 6, rank)).filter(Boolean);
+    const rankAllRaw = (await pool(found, 12, rank)).filter(Boolean);
     const seenEsc = rankAllRaw.map((c) => c.minEscrow).filter((x) => x > 0n);
     if (seenEsc.length) {
       const lowest = seenEsc.reduce((a, b) => (a < b ? a : b));
@@ -749,23 +762,19 @@ async function main() {
     console.log("miners with recent settled payments on the explorer:", rankedAll.length);
     const ranked = [...rankedAll]
       .sort((a, b) => (Number(fresh(b)) - Number(fresh(a))) || (b.score - a.score))
-      .slice(0, Number(process.env.PROOF_POOL || 120)); // the model name is only known after the info-proof, so check many miners to find the big models
-    const proven = (await pool(ranked, 8, proof)).filter(Boolean);
+      .slice(0, Number(process.env.PROOF_POOL || 400)); // the model name is only known after the info-proof, so check many miners to find the big models
+    const proven = (await pool(ranked, 16, proof)).filter(Boolean);
     {
       const sz = (c) => { const m = String(c.slug || "").match(/(\d+(?:\.\d+)?)\s*b\b/i); return m ? Number(m[1]) : 0; };
       const bySlug = {};
       for (const c of proven) bySlug[c.slug] = (bySlug[c.slug] || 0) + 1;
       console.log("ready miners by model (checked " + ranked.length + "): " + Object.entries(bySlug).sort((x, y) => sz({ slug: y[0] }) - sz({ slug: x[0] })).map(([k, v]) => `${k} x${v}`).join(", "));
     }
-    const good = proven.filter(fresh);
-    const rest = proven.filter((c) => !fresh(c));
     // the biggest model first: more compute per token = more G_n = more vouchers (14b beats 8b, 32b beats 14b)
     const sizeOf = (c) => { const m = String(c.slug || "").match(/(\d+(?:\.\d+)?)\s*b\b/i); return m ? Number(m[1]) : 0; };
-    // same size: the miner with the better success ratio first. Fresh miners stay ahead of the others, but the others are sorted by size too
-    // (the explorer often gives no timestamps, so every miner counts as "not fresh").
-    const shaky = (c) => (Number(c.ratio || 0) < 0.6 ? 1 : 0); // a miner that fails often costs fees and minutes: try it last
-    const bySize = (x, y) => (shaky(x) - shaky(y)) || (sizeOf(y) - sizeOf(x)) || (Number(y.ratio || 0) - Number(x.ratio || 0)) || ((y.paid || 0) - (x.paid || 0));
-    list = [...good.slice(0, 12).sort(bySize), ...good.slice(12).sort(bySize), ...rest.sort(bySize)];
+    // only the model size decides the order; same size: the better success ratio, then more paid sessions
+    const bySize = (x, y) => (sizeOf(y) - sizeOf(x)) || (Number(y.ratio || 0) - Number(x.ratio || 0)) || ((y.paid || 0) - (x.paid || 0));
+    list = [...proven].sort(bySize);
     const bad0 = loadBad();
     // Miners to avoid by hand: the AVOID_MINERS variable, addresses or their first 6+ characters, separated by commas or spaces.
     const avoid = (process.env.AVOID_MINERS || "").split(/[\s,]+/).filter((x) => x.length >= 6);
@@ -810,7 +819,7 @@ async function main() {
   let minerIdx = 0;
   let attempts = 0;
   let parts = splitN;
-  const MAX_ATTEMPTS = Number(process.env.MAX_ATTEMPTS || 3);
+  const MAX_ATTEMPTS = Number(process.env.MAX_ATTEMPTS || 2);
   const defer = PATIENCE_MS > 0;
   // end the attempts of the round; exits at once only when nothing is out of the wallet
   const mustEnd = (msg) => {
@@ -890,7 +899,7 @@ async function main() {
       console.log(`session ${attempts}: ${c.miner.slice(0, 8)}... at ${new URL(c.endpoint).hostname} (model ${c.slug}); open fee ${fmt(fee)} FLOP; escrow ${fmt(esc)} FLOP; ${partsLeft} part(s) left`);
       const multNow = await multOf(api);
       if (multNow !== null) console.log(`fee multiplier now: ${multNow.toFixed(1)}x (ceiling ${MAX_MULT}x)`);
-      const m = await runOne(api, pair, c, esc, `s${attempts}`, { patienceMs: PATIENCE_MS, settleMs: SETTLE_MS, defer });
+      const m = await runOne(api, pair, c, esc, `s${attempts}`, { patienceMs: PATIENCE_MS > 0 && modelSize(c.slug) >= BIG_MODEL_B ? Math.max(PATIENCE_MS, PATIENCE_BIG_MS) : PATIENCE_MS, settleMs: SETTLE_MS, defer });
 
       const stormy = multNow !== null && multNow > 50; // many miners sign no offers above 50x, so a missing acknowledgement may not be their fault
       if (m.ok) {
@@ -905,8 +914,9 @@ async function main() {
         continue;
       }
       if (m.deferred) {
-        markBad(c, stormy ? "fail" : "slow", m.verifiedSecs);
-        console.log(`remembering ${c.miner.slice(0, 8)}... as ${stormy ? "failed" : "slow"} (no answer in time)`);
+        const bigM = modelSize(c.slug) >= BIG_MODEL_B;
+        markBad(c, (stormy || bigM) ? "fail" : "slow", m.verifiedSecs);
+        console.log(`remembering ${c.miner.slice(0, 8)}... as ${(stormy || bigM) ? "failed (a few hours)" : "slow"} (no answer in time)`);
         tableScale = Math.max(0.25, tableScale * 0.75);
         stuck.push({ cid: m.cid, c, esc, verified: !!m.verified, verifiedSecs: m.verifiedSecs });
         committed += esc;
@@ -965,12 +975,10 @@ async function main() {
   }
   if (paid.length) console.log(`spent FLOP in this run: ${fmt(total)} in ${paid.length} session(s)`);
   if (unresolved.length) {
+    // the refund inside this run did not finish (any reason): close here, the workflow hands each channel to the recover workflow
     const ids = unresolved.map((x) => x.cid);
-    if (paid.length) {
-      console.log(`UNRESOLVED CHANNELS: ${ids.join(" ")}`);
-    } else {
-      stop(`open outcome unknown; ${ids.length} channel(s) could not be refunded (channel ${ids.join(", channel ")}); escrow may still be locked. The recover workflow takes over.`);
-    }
+    console.log(`UNRESOLVED CHANNELS: ${ids.join(" ")}`);
+    console.log("closing this run; the recover workflow takes these channels and the next spend run starts");
   }
   if (paid.length) process.exit(0);
   soft("no miner completed a paid session in this run; will try again");
