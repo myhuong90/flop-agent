@@ -6,7 +6,7 @@ on:
   workflow_dispatch:
     inputs:
       channel:
-        description: "Channel id: 0x followed by 64 hex characters. Empty = every channel named in an open 'Testnet spend stopped' issue"
+        description: "Channel id(s): 0x followed by 64 hex characters, several separated by spaces. Empty = every channel named in an open 'Testnet spend stopped' issue"
         required: false
         default: ""
       send:
@@ -79,7 +79,9 @@ jobs:
         run: |
           set +e
           cleared=""
+          failed=""
           notcleared=0
+          # one channel after the other (same wallet: never two refund calls at once)
           for ch in $LIST; do
             echo "=== channel $ch"
             CHANNEL="$ch" node recover.mjs 2>&1 | tee out.txt
@@ -87,10 +89,22 @@ jobs:
             if [ "$code" = "0" ] && grep -qE '^RECOVERED:|^CHANNEL ALREADY CLOSED|^CHANNEL NOT FOUND' out.txt; then
               cleared="$cleared $ch"
             else
+              failed="$failed $ch"
               notcleared=1
             fi
           done
           echo "cleared:${cleared:- none}"
+          echo "not cleared:${failed:- none}"
+
+          if [ "$SEND" = "true" ]; then
+            # a channel that still could not be refunded gets a stopped issue (if none names it yet): the 3-hour timer of this
+            # workflow then tries it again, and spending is held until it is cleared
+            for ch in $failed; do
+              if ! gh issue list --state open --search 'in:title "Testnet spend stopped"' --json body --jq '.[].body' | tr 'A-FX' 'a-fx' | grep -q "$ch"; then
+                gh issue create --title "Testnet spend stopped" --body "Channel $ch could not be refunded yet. The recover workflow tries again every 3 hours, and when the channel is cleared it closes this issue and starts spending again. Run: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+              fi
+            done
+          fi
 
           if [ "$SEND" = "true" ] && [ -n "$cleared" ]; then
             # close the stopped issues whose channel is cleared
@@ -104,8 +118,10 @@ jobs:
               done
             done
             left=$(gh issue list --state open --search 'in:title "Testnet spend stopped"' --json number --jq length)
-            if [ "$left" = "0" ]; then
-              echo "no stopped issue is left: starting the spend workflow"
+            if [ -n "$failed" ]; then
+              echo "some channels are not cleared yet; not starting the spend workflow (the timer retries them)"
+            elif [ "$left" = "0" ]; then
+              echo "no stopped issue is left: starting the spend workflow (once)"
               gh workflow run spend.yml -f send=true -f max_flop=all -f auto=true
             else
               echo "$left stopped issue(s) remain (another channel or no channel id); not starting the spend workflow"
