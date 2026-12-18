@@ -81,9 +81,10 @@ jobs:
         if: steps.gate.outputs.skip != 'true'
         env:
           GH_TOKEN: ${{ github.token }}
+          EXTRA_MINER_ISSUES: ${{ vars.EXTRA_MINER_ISSUES }}
         run: |
           : > comments.txt
-          for n in 1884 1338; do
+          for n in 1884 1338 $EXTRA_MINER_ISSUES; do
             gh api "repos/flop-labs/network/issues/$n" --jq '.body // ""' >> comments.txt || true
             echo "=====COMMENT=====" >> comments.txt
             gh api --paginate "repos/flop-labs/network/issues/$n/comments" --jq '.[] | .body + "\n=====COMMENT====="' >> comments.txt || true
@@ -99,7 +100,7 @@ jobs:
           restore-keys: |
             bad-miners-
 
-      - name: Spend one session (escrow set by the miner, capped; up to three miners, then stop)
+      - name: Spend one session (escrow set by the miner, capped; up to two miners, largest model first, then stop)
         if: steps.gate.outputs.skip != 'true'
         env:
           AGENT_WALLET_SEED: ${{ secrets.AGENT_WALLET_SEED }}
@@ -121,7 +122,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set +e
-          max_attempts=2
+          max_attempts=1   # one run of spend.mjs = at most 2 miners; no second round in the same job
           attempt=1
           success=0
           unknown=0
@@ -154,16 +155,26 @@ jobs:
             exit $code
           fi
 
+          # channels the refund inside this run could not finish (any reason): hand each to the recover workflow, once,
+          # whatever the outcome of the run was; the run then closes and the next spend run is started below
+          # when recover was called, it starts the next spend run itself, so this run does not start one
+          # ONE recover run for all of them (spend and recover share one queue slot: a second pending run would cancel the first)
+          handed=0
+          ids=$(grep '^UNRESOLVED CHANNELS:' out.txt | grep -oE '0x[0-9a-fA-F]{64}' | tr 'A-FX' 'a-fx' | sort -u | tr '\n' ' ')
+          if [ -n "$ids" ]; then
+            gh workflow run recover.yml -f channel="$ids" -f send=true -f auto=true && handed=1
+          fi
+
           if [ "$success" = "1" ]; then
             gh issue create --title "Testnet spend sent" --body "A paid session settled (escrow ceiling: $MAX_FLOP). See the run log: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
-            # channels left for the recover workflow (the refund must wait for the chain): start recover for each, once
-            for ch in $(grep '^UNRESOLVED CHANNELS:' out.txt | grep -oE '0x[0-9a-fA-F]{64}' | tr 'A-FX' 'a-fx' | sort -u); do
-              gh workflow run recover.yml -f channel="$ch" -f send=true -f auto=true
-            done
             for n in $(gh issue list --state open --search 'in:title "Testnet claim stopped"' --json number --jq '.[].number'); do
               gh issue close "$n" --comment "A paid session settled, so the agent may claim again."
             done
             # keep spending: start the next session at once; it ends with "not enough free FLOP", and only then the claim agent refills the wallet
+            if [ "$handed" = "1" ]; then
+              echo "recover was called for left channels; it starts the next spend run, so none is started here"
+              exit 0
+            fi
             limit="${MAX_CHAIN_PER_DAY:-100}"
             since=$(date -u -d '24 hours ago' +%Y-%m-%dT%H:%M:%SZ)
             today=$(gh issue list --state all --search "in:title \"Testnet spend sent\" created:>=$since" --limit 100 --json number --jq length)
@@ -194,6 +205,10 @@ jobs:
           # start the next run at once instead of waiting for the 3-hour timer (the new run waits in the queue until this one ends)
           if grep -q 'fee burn limit reached' out.txt; then
             echo "daily fee burn limit reached: not starting another run now; the timer will start the next one"
+            exit 0
+          fi
+          if [ "$handed" = "1" ]; then
+            echo "recover was called for left channels; it starts the next spend run, so none is started here"
             exit 0
           fi
           recent=$(gh run list --workflow spend.yml --limit 100 --json createdAt --jq '[.[] | select((.createdAt|fromdateiso8601) > (now-7200))] | length')
