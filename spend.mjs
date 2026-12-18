@@ -43,7 +43,7 @@ const SETTLE_MS = Number(process.env.SETTLE_PATIENCE_SEC || 300) * 1000;
 const SPLIT_ROUNDS = 3;
 const SESSION_TIMEOUT_MS = Math.min(28 * 60 * 1000, (MAX_DURATION_SEC + 180) * 1000); // give up on one paid session
 const MAX_TRIES = 3; // miners tried in one session (one run of this script)
-const BUDGET_MS = Number(process.env.BUDGET_MIN || 20) * 60 * 1000; // do not start a new miner after this long
+const BUDGET_MS = Number(process.env.BUDGET_MIN || 30) * 60 * 1000; // do not start a new miner after this long
 const T0 = Date.now();
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -86,15 +86,18 @@ const PROMPTS = [
   "Describe how a blockchain reaches consensus under proof of stake. Walk through a block proposal, attestation and finality with an example, and discuss two attack scenarios and defences.",
 ];
 // The new voucher rule counts the input the miner reads too, so each session sends a big data table (about 16 thousand tokens)
-// and asks for an analysis. TABLE_CHARS sets the size of the table in characters (about 2.5 characters per token for numbers).
-const TABLE_CHARS = Math.max(2000, Math.floor(Number(process.env.TABLE_CHARS || 60000)));
+// and asks for an analysis. TABLE_CHARS sets the size of the table in characters. Qwen reads every digit as its own token, so a
+// table of numbers costs about 1.7 characters per token: 40000 characters is about 23 thousand tokens, inside a 32 thousand context.
+// After a session that got no answer the next table is half as big (tableScale), in case the table was too big for that miner.
+let tableScale = 1;
+const TABLE_CHARS = Math.max(2000, Math.floor(Number(process.env.TABLE_CHARS || 40000)));
 const buildTable = () => {
   const regions = ["North", "South", "East", "West", "Central"];
   const items = ["widget", "gadget", "sprocket", "gizmo", "bracket", "valve", "sensor", "cable"];
   const rows = ["date,region,product,units,unit_price,discount_pct,returns"];
   let len = rows[0].length;
   let day = 0;
-  while (len < TABLE_CHARS) {
+  while (len < TABLE_CHARS * tableScale) {
     const d = new Date(Date.UTC(2026, 0, 1) + (day++ % 365) * 86400000).toISOString().slice(0, 10);
     const r = regions[Math.floor(Math.random() * regions.length)];
     const it = items[Math.floor(Math.random() * items.length)] + "-" + (1 + Math.floor(Math.random() * 9));
@@ -884,6 +887,7 @@ async function main() {
       if (m.deferred) {
         markBad(c, stormy ? "fail" : "slow", m.verifiedSecs);
         console.log(`remembering ${c.miner.slice(0, 8)}... as ${stormy ? "failed" : "slow"} (no answer in time)`);
+        tableScale = Math.max(0.25, tableScale / 2);
         stuck.push({ cid: m.cid, c, esc, verified: !!m.verified, verifiedSecs: m.verifiedSecs });
         committed += esc;
         partsLeft--;
