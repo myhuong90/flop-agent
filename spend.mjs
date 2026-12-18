@@ -38,8 +38,8 @@ const MAX_DURATION_SEC = Number(process.env.MAX_DURATION_SEC || 1200);
 // PATIENCE_SEC (or without settlement SETTLE_PATIENCE_SEC after the reply) is left, not waited for: the next one starts at once, and
 // the left channels are refunded at the end of the round and the refunded FLOP is spent in the next round. PATIENCE_SEC=0: wait as before.
 const SPLIT_SESSIONS = Math.max(1, Math.floor(Number(process.env.SPLIT_SESSIONS || 1)));
-const PATIENCE_MS = Number(process.env.PATIENCE_SEC === undefined || process.env.PATIENCE_SEC === "" ? 360 : process.env.PATIENCE_SEC) * 1000;
-const SETTLE_MS = Number(process.env.SETTLE_PATIENCE_SEC || 300) * 1000;
+const PATIENCE_MS = Number(process.env.PATIENCE_SEC === undefined || process.env.PATIENCE_SEC === "" ? 180 : process.env.PATIENCE_SEC) * 1000;
+const SETTLE_MS = Number(process.env.SETTLE_PATIENCE_SEC || 90) * 1000;
 const SPLIT_ROUNDS = 3;
 const SESSION_TIMEOUT_MS = Math.min(28 * 60 * 1000, (MAX_DURATION_SEC + 180) * 1000); // give up on one paid session
 const MAX_TRIES = 3; // miners tried in one session (one run of this script)
@@ -88,7 +88,7 @@ const PROMPTS = [
 // The new voucher rule counts the input the miner reads too, so each session sends a big data table (about 16 thousand tokens)
 // and asks for an analysis. TABLE_CHARS sets the size of the table in characters. Qwen reads every digit as its own token, so a
 // table of numbers costs about 1.7 characters per token: 30000 characters is about 18 thousand tokens, inside a 32 thousand context.
-// After a session that got no answer the next table is half as big (tableScale), in case the table was too big for that miner.
+// After a session that got no answer the next table is a quarter smaller (tableScale), in case the table was too big for that miner.
 let tableScale = 1;
 const TABLE_CHARS = Math.max(2000, Math.floor(Number(process.env.TABLE_CHARS || 30000)));
 const buildTable = () => {
@@ -594,6 +594,11 @@ async function runOne(api, pair, c, esc, label, opts = {}) {
       const m = String(e?.message || e).match(/0x[0-9a-fA-F]{64}/);
       const cid = m ? m[0] : preparedId ? "0x" + preparedId.replace(/^0x/, "") : null;
       if (!cid) stop("open outcome unknown; no channel id was captured; not retrying. Look for the channel id in the log above.");
+      if (opts.defer) {
+        // do not wait here: the next miner starts at once, and this channel is checked (paid when closed after a verified reply) or refunded at the end of the round
+        console.log(`${label} connection dropped${verified ? " after a verified reply" : ""}; channel ${cid} is left for the check and refund at the end of the round`);
+        return { ok: false, deferred: true, cid, verified, verifiedSecs, msg };
+      }
       console.log(`outcome unknown; checking channel ${cid} on a fresh connection (up to about 2 minutes)...`);
       let state = null;
       for (let k = 0; k < (opts.defer ? 3 : 5); k++) {
@@ -790,7 +795,7 @@ async function main() {
   let minerIdx = 0;
   let attempts = 0;
   let parts = splitN;
-  const MAX_ATTEMPTS = Number(process.env.MAX_ATTEMPTS || 2);
+  const MAX_ATTEMPTS = Number(process.env.MAX_ATTEMPTS || 3);
   const defer = PATIENCE_MS > 0;
   // end the attempts of the round; exits at once only when nothing is out of the wallet
   const mustEnd = (msg) => {
@@ -887,10 +892,10 @@ async function main() {
       if (m.deferred) {
         markBad(c, stormy ? "fail" : "slow", m.verifiedSecs);
         console.log(`remembering ${c.miner.slice(0, 8)}... as ${stormy ? "failed" : "slow"} (no answer in time)`);
-        tableScale = Math.max(0.25, tableScale / 2);
+        tableScale = Math.max(0.25, tableScale * 0.75);
         stuck.push({ cid: m.cid, c, esc, verified: !!m.verified, verifiedSecs: m.verifiedSecs });
         committed += esc;
-        partsLeft--;
+        // the part is NOT done: the next miner takes it at once (up to MAX_ATTEMPTS miners); all left channels are refunded at the end
         try { await api.disconnect(); } catch {} // cuts the abandoned session
         api = null;
         continue;
@@ -928,7 +933,7 @@ async function main() {
       }
       stuck = [];
     }
-    parts = Math.min(splitN, back);
+    parts = Math.min(partsLeft, back); // parts still missing after this round, and FLOP that came back to pay them
     if (parts > 0 && Date.now() - T0 > BUDGET_MS) { console.log("time budget used; the refunded FLOP stays for the next run"); break; }
   }
 
