@@ -568,13 +568,18 @@ async function liveCheck(c) {
 // The miner's own signed offer, asked for right now: proves it is up and takes sessions (a busy miner answers 503) and tells the escrow it wants.
 async function fetchOffer(c) {
   const r = await http(c.endpoint + "/session/offer", {}, 10000, 65536);
-  const o = r.json && r.json.offer;
-  if (r.status !== 200 || !o || o.minEscrow == null) return null;
-  let minEscrow;
-  try { minEscrow = BigInt(String(o.minEscrow).replace(/,/g, "").split(".")[0]); } catch { return null; }
-  if (minEscrow <= 0n) return null;
+  const j = r.json;
+  const why = j && (j.error || j.reason || j.message);
+  const reason = r.status === 0 ? "no connection or no answer" : `HTTP ${r.status}${why ? " " + String(why).slice(0, 60) : ""}`;
+  if (r.status !== 200 || !j) return { offer: null, reason };
+  // the answer may come in a few shapes; take the offer from wherever it is
+  const o = (j.offer && typeof j.offer === "object" ? j.offer : null) || (Array.isArray(j.data) && j.data[0] && j.data[0].offer) || (j.data && j.data.offer) || (j.minEscrow != null ? j : null);
+  if (!o || o.minEscrow == null) return { offer: null, unparsable: true, reason: `HTTP 200 but unknown shape (keys: ${Object.keys(j).slice(0, 8).join(",")})` };
+  let minEscrow = 0n;
+  try { const v = String(o.minEscrow).replace(/,/g, "").trim(); minEscrow = v.includes(".") ? parseFlop(v) : BigInt(v); } catch {}
+  if (minEscrow <= 0n) return { offer: null, unparsable: true, reason: `HTTP 200 but minEscrow not readable (${String(o.minEscrow).slice(0, 30)})` };
   const maxDuration = Number(o.maxDuration || o.maxDurationSeconds || 0) || 0;
-  return { minEscrow, maxDuration };
+  return { offer: { minEscrow, maxDuration }, reason: "ok" };
 }
 
 async function capacityOk(api, miner) {
@@ -1013,10 +1018,16 @@ async function main() {
       if (!again) { console.log(`skipping ${c.miner.slice(0, 8)}...: not connected or not ready (live check failed just now)`); continue; }
       c.slug = again.slug;
       let offerDur = 0;
+      let useVia = OPEN_VIA;
+      let off = null;
       if (OPEN_VIA === "offer") {
         // the escrow is the one the miner's own offer asks (never more: in offer mode the whole escrow is what the miner can take)
-        const off = await fetchOffer(c);
-        if (!off) { console.log(`skipping ${c.miner.slice(0, 8)}...: no signed offer right now (busy or not taking sessions)`); continue; }
+        const fo = await fetchOffer(c);
+        if (!fo.offer && fo.unparsable) { console.log(`${c.miner.slice(0, 8)}...: its offer answer cannot be read (${fo.reason}); this session is opened with force instead`); useVia = "force"; }
+        else if (!fo.offer) { console.log(`skipping ${c.miner.slice(0, 8)}...: no signed offer right now (${fo.reason})`); continue; }
+        else off = fo.offer;
+      }
+      if (useVia === "offer") {
         if (off.minEscrow > escrow) { console.log(`skipping ${c.miner.slice(0, 8)}...: its offer asks for ${fmt(off.minEscrow)} FLOP, above the ceiling ${fmt(escrow)} FLOP`); continue; }
         if (free < off.minEscrow + reserve) { console.log(`skipping ${c.miner.slice(0, 8)}...: its offer asks for ${fmt(off.minEscrow)} FLOP and the wallet has ${fmt(free)} FLOP (fee reserve ${fmt(reserve)})`); continue; }
         esc = off.minEscrow;
@@ -1024,15 +1035,15 @@ async function main() {
       }
 
       attempts++;
-      console.log(`session ${attempts}: ${c.miner.slice(0, 8)}... at ${new URL(c.endpoint).hostname} (model ${c.slug}); open fee ${fmt(fee)} FLOP; escrow ${fmt(esc)} FLOP; via ${OPEN_VIA}; max tokens ${maxTokensFor(c.slug)}; ${partsLeft} part(s) left`);
+      console.log(`session ${attempts}: ${c.miner.slice(0, 8)}... at ${new URL(c.endpoint).hostname} (model ${c.slug}); open fee ${fmt(fee)} FLOP; escrow ${fmt(esc)} FLOP; via ${useVia}; max tokens ${maxTokensFor(c.slug)}; ${partsLeft} part(s) left`);
       const multNow = await multOf(api);
       if (multNow !== null) console.log(`fee multiplier now: ${multNow.toFixed(1)}x (ceiling ${MAX_MULT}x)`);
       const drops0 = wsDrops;
       let m = null;
-      for (const ix of (OPEN_VIA === "offer" ? INDEXERS : [null])) {
+      for (const ix of (useVia === "offer" ? INDEXERS : [null])) {
         m = await runOne(api, pair, c, esc, `s${attempts}`, {
           patienceMs: PATIENCE_MS > 0 && modelSize(c.slug) >= BIG_MODEL_B ? Math.max(PATIENCE_MS, PATIENCE_BIG_MS) : PATIENCE_MS,
-          settleMs: SETTLE_MS, defer, via: OPEN_VIA, indexerUrl: ix,
+          settleMs: SETTLE_MS, defer, via: useVia, indexerUrl: ix,
           maxDurationSec: offerDur ? Math.min(MAX_DURATION_SEC, offerDur) : MAX_DURATION_SEC,
         });
         if (!m.noCost) break;
