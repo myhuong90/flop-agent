@@ -56,7 +56,9 @@ const modelSize = (slug) => { const m = String(slug || "").match(/(\d+(?:\.\d+)?
 // Big models read a long table slower, so they get more time before the session is left, and a miner that is late is not banned for days.
 const BIG_MODEL_B = Number(process.env.BIG_MODEL_B || 30);
 const PATIENCE_BIG_MS = Number(process.env.PATIENCE_BIG_SEC || 420) * 1000;
-const SHAKY_BELOW = Number(process.env.SHAKY_BELOW || 0.4); // success ratio under this = tried last (was 0.6)
+const SHAKY_BELOW = Number(process.env.SHAKY_BELOW || 0.4); // (kept for old settings; the order now uses the health test below)
+const HEALTHY_RATIO = Number(process.env.HEALTHY_RATIO || 0.9); // a healthy miner: success ratio at least this ...
+const HEALTHY_MIN_PAID = Number(process.env.HEALTHY_MIN_PAID || 3); // ... and at least this many paid sessions in the explorer window
 const DROP_WAIT_MS = Number(process.env.DROP_WAIT_SEC || 480) * 1000; // reply already verified, then the connection dropped: wait this long to reconnect and settle, else skip to the next session
 const DROP_WAIT_NOREPLY_MS = 120 * 1000; // connection dropped before any verified reply: short wait only
 const SESSION_TIMEOUT_MS = Math.min(28 * 60 * 1000, (MAX_DURATION_SEC + 180) * 1000); // give up on one paid session
@@ -108,6 +110,7 @@ const PROMPTS = [
 // table of numbers costs about 1.7 characters per token: 30000 characters is about 18 thousand tokens, inside a 32 thousand context.
 // After a session that got no answer the next table is a quarter smaller (tableScale), in case the table was too big for that miner.
 let tableScale = 1;
+const TABLE_SCALE_MIN = Math.min(1, Math.max(0.25, Number(process.env.TABLE_SCALE_MIN || 1))); // 1 = never shrink; lower it only to allow shrinking after failures
 const TABLE_CHARS = Math.max(2000, Math.floor(Number(process.env.TABLE_CHARS || 30000)));
 const buildTable = () => {
   const regions = ["North", "South", "East", "West", "Central"];
@@ -157,6 +160,42 @@ function loadBad() {
     return out;
   } catch { return {}; }
 }
+// Channels whose refund must wait for the chain (a few minutes): kept here and refunded by a later pass of the same job, so nobody idles.
+const PENDING_FILE = ".pending-channels.json";
+const NOWAIT = process.env.REFUND_NOWAIT === "1";   // do not wait for the chain: refund only what is ready, keep the rest
+const DRAIN_ONLY = process.env.DRAIN_ONLY === "1";  // only refund the pending channels (waiting as long as needed), then exit
+function loadPending() { try { const a = JSON.parse(readFileSync(PENDING_FILE, "utf8")); return Array.isArray(a) ? a : []; } catch { return []; } }
+function savePending(a) { try { writeFileSync(PENDING_FILE, JSON.stringify(a)); } catch {} }
+const nc = (x) => "0x" + String(x).replace(/^0x/i, "").toLowerCase();
+function addPending(cid0, verified, waitS) {
+  const cid = nc(cid0);
+  const a = loadPending();
+  const i = a.findIndex((x) => x.cid === cid);
+  const due = waitS ? Date.now() + waitS * 1000 : 0;
+  if (i < 0) a.push({ cid, verified: !!verified, t: Date.now(), dueAt: due });
+  else { a[i] = { ...a[i], verified: !!verified || a[i].verified, dueAt: due || a[i].dueAt }; }
+  savePending(a);
+}
+function setDue(cid, waitS) { savePending(loadPending().map((x) => (x.cid === cid ? { ...x, dueAt: Date.now() + waitS * 1000 } : x))); }
+function dropPending(cid0) { const cid = nc(cid0); savePending(loadPending().filter((x) => x.cid !== cid)); }
+async function drainPending(pair, failedOut) {
+  for (const p of loadPending()) {
+    // not due yet: do not even connect, the pass goes on with its sessions; the channel is refunded when its time has come
+    if (NOWAIT && p.dueAt && p.dueAt - Date.now() > 20000) { console.log(`pending channel ${p.cid}: due in about ${Math.round((p.dueAt - Date.now()) / 1000)}s`); continue; }
+    const st = await channelName(p.cid);
+    const closed = st === "none" || (st && /Closed|Settled/i.test(st));
+    const o = { maxWaitS: NOWAIT ? 20 : REFUND_MAX_WAIT_S };
+    const r = closed ? "gone" : await selfRecover(pair, p.cid, o);
+    if (r === "pending") { if (o.waitS) setDue(p.cid, o.waitS); console.log(`pending channel ${p.cid}: the chain does not allow the refund yet`); continue; }
+    dropPending(p.cid);
+    if (r === "failed") { failedOut.push(p.cid); console.log(`pending channel ${p.cid}: the refund failed`); continue; }
+    console.log(`pending channel ${p.cid}: ${r}; its escrow is back in the wallet${p.verified ? " (the reply was verified earlier)" : ""}`);
+  }
+}
+// The public RPC sometimes closes the websocket (1006) in the middle of a session. That is not the miner's fault.
+let wsDrops = 0;
+let KEEP_API = null;
+setInterval(() => { try { if (KEEP_API && KEEP_API.isConnected) KEEP_API.rpc.chain.getFinalizedHead().catch(() => {}); } catch {} }, 15000).unref();
 function markBad(c, kind = "fail", secs = null) {
   const b = loadBad();
   const prev = b[badKey(c)];
@@ -173,14 +212,20 @@ function parseFlop(s) {
 
 const MAX_FEE = parseFlop((process.env.MAX_OPEN_FEE || "1.3").trim()); // highest acceptable open fee
 const MIN_ESCROW = parseFlop((process.env.MIN_ESCROW || "1").trim()); // smallest escrow this agent opens (vouchers follow compute, not escrow)
-const MAX_TOKENS = Math.max(64, Math.floor(Number(process.env.MAX_TOKENS || 2048))); // long answers = more compute = more vouchers
+const MAX_TOKENS_FIXED = process.env.MAX_TOKENS ? Math.max(64, Math.floor(Number(process.env.MAX_TOKENS))) : 0; // long answers = more compute = more vouchers
+// default: 4096 tokens for models under the big-model size, 2048 for the big ones (they are slower and a miner's turn deadline is about 60 s)
+function maxTokensFor(slug) { return MAX_TOKENS_FIXED || (modelSize(slug) >= BIG_MODEL_B ? 2048 : 4096); }
+// How the channel is opened: "offer" = the miner's own signed offer (it agreed before anything is paid; no PendingAck wait), "force" = the old force-open.
+const OPEN_VIA = String(process.env.OPEN_VIA || "offer").toLowerCase() === "force" ? "force" : "offer";
+// Offer indexers, tried in this order when one has no usable offer (that costs nothing: no channel is submitted)
+const INDEXERS = String(process.env.INDEXER_URLS || "https://flopmesh.com,https://mailbox.testnet.flop.network,https://flop.tensormesh.app").split(",").map((x) => x.trim()).filter(Boolean);
 const BURN_MAX = parseFlop((process.env.BURN_MAX || "3").trim()); // most FLOP a run may lose to failed attempts
 const REFUND_FEE_MIN = MAX_FEE + MAX_FEE / 4n; // free FLOP needed for one refund call
 // FLOP that always stays in the wallet as gas: RESERVE_FLOP (default 1), or the open fee + 1.5 x the refund fee + 0.2 FLOP when that is more
 // The SDK refuses to open a channel above a 50x fee multiplier by default (maxFeeMultiplierRaw overrides it).
 // The chain itself caps the multiplier at 100x, so MAX_FEE_MULTIPLIER defaults to 100; MAX_OPEN_FEE still limits the real fee.
 const FEE_SCALE = typeof sdk.FEE_MULTIPLIER_SCALE === "bigint" ? sdk.FEE_MULTIPLIER_SCALE : 10n ** 18n;
-const MAX_MULT = Number(process.env.MAX_FEE_MULTIPLIER || 100);
+const MAX_MULT = Number(process.env.MAX_FEE_MULTIPLIER || 100); // 100 = the chain's own maximum, so the run never waits for a cheaper network; set e.g. 60 to wait when fees are very high
 const FEE_CEIL_RAW = (BigInt(Math.round(MAX_MULT * 1000)) * FEE_SCALE) / 1000n;
 const multOf = async (api) => {
   try {
@@ -207,10 +252,11 @@ const LOW_MIN = parseFlop((process.env.LOW_MIN_ESCROW || "0.8").trim()); // smal
 
 async function connect() {
   const provider = new WsProvider(RPC_WS, 2500, {}, 20000);
+  provider.on("disconnected", () => { wsDrops++; });
   let timer;
   try {
     return await Promise.race([
-      ApiPromise.create({ provider }),
+      ApiPromise.create({ provider }).then((a) => { KEEP_API = a; return a; }),
       new Promise((_, rej) => { timer = setTimeout(() => rej(new Error("websocket connect timeout")), 60000); }),
     ]);
   } finally {
@@ -315,6 +361,7 @@ async function selfRecover(pair, channelHex, opts = {}) {
         const bs = await blockSeconds(a);
         const waitS = Math.min(Math.ceil((deadline + 3 - bestNum) * bs) + 8, 1500);
         if (opts.maxWaitS > 0 && waitS > opts.maxWaitS) {
+          opts.waitS = waitS; // the caller keeps the due time of this channel
           console.log(`channel is ${name}: the refund (${call}) is possible only in about ${waitS}s (block ${deadline}); not waiting here, the recover workflow takes it`);
           await a.disconnect();
           return "pending";
@@ -472,7 +519,11 @@ async function rank(c) {
   }
   const seen = allSessions.length;
   const spanH = ((now - oldest) / 3600000).toFixed(1);
-  return { ...c, paid: paidS.length, bad, ratio, ageMin, minEscrow, seen, spanH, score: paidS.length * ratio };
+  const isBadS = (x) => /REFUND|TIMEOUT|TIMED|FAIL|EXPIR|CANCEL/i.test(String(x.paymentStatus || "") + " " + String(x.status || ""));
+  const tOf = (x) => Date.parse(x.updatedAt || x.openedAt || "") || 0;
+  const fin10 = allSessions.filter((x) => x.paymentStatus === "PAID" || isBadS(x)).sort((a, b) => tOf(b) - tOf(a)).slice(0, 10);
+  const recent10Bad = fin10.filter(isBadS).length;
+  return { ...c, paid: paidS.length, bad, ratio, ageMin, minEscrow, seen, spanH, recent10Bad, score: paidS.length * ratio };
 }
 
 async function proof(c) {
@@ -483,7 +534,47 @@ async function proof(c) {
   if (r.status !== 200 || typeof slug !== "string" || !slug) return null;
   const ready = r.json?.ready ?? p?.ready;
   if (ready === false) return null; // the miner says it is not ready
-  return { ...c, slug };
+  return { ...c, slug, _info: r.json };
+}
+
+// A status field that says "not connected / not synced / not ready" in the miner's answer.
+function offlineFlag(o, depth = 0) {
+  if (!o || typeof o !== "object" || depth > 2) return null;
+  for (const [k, v] of Object.entries(o)) {
+    if (v === false && /connect|sync|online|healthy|ready|alive/i.test(k)) return k;
+    if (v && typeof v === "object") { const f = offlineFlag(v, depth + 1); if (f) return f; }
+  }
+  return null;
+}
+// Right before a channel is opened: the miner must answer TWICE, a few seconds apart, quickly and without any "not ready" flag.
+const LIVE_GAP_MS = Number(process.env.LIVE_GAP_SEC || 3) * 1000;
+const LIVE_MAX_MS = Number(process.env.LIVE_MAX_MS || 6000);
+async function liveCheck(c) {
+  let last = null;
+  for (let i = 0; i < 2; i++) {
+    const t = Date.now();
+    const p = await proof(c);
+    const ms = Date.now() - t;
+    if (!p) { console.log(`live check ${i + 1}/2: ${c.miner.slice(0, 8)}... gave no valid answer`); return null; }
+    const flag = offlineFlag(p._info);
+    if (flag) { console.log(`live check ${i + 1}/2: ${c.miner.slice(0, 8)}... reports ${flag}=false`); return null; }
+    if (ms > LIVE_MAX_MS) { console.log(`live check ${i + 1}/2: ${c.miner.slice(0, 8)}... answered in ${ms} ms (limit ${LIVE_MAX_MS})`); return null; }
+    last = p;
+    if (i === 0) await sleep(LIVE_GAP_MS);
+  }
+  return last;
+}
+
+// The miner's own signed offer, asked for right now: proves it is up and takes sessions (a busy miner answers 503) and tells the escrow it wants.
+async function fetchOffer(c) {
+  const r = await http(c.endpoint + "/session/offer", {}, 10000, 65536);
+  const o = r.json && r.json.offer;
+  if (r.status !== 200 || !o || o.minEscrow == null) return null;
+  let minEscrow;
+  try { minEscrow = BigInt(String(o.minEscrow).replace(/,/g, "").split(".")[0]); } catch { return null; }
+  if (minEscrow <= 0n) return null;
+  const maxDuration = Number(o.maxDuration || o.maxDurationSeconds || 0) || 0;
+  return { minEscrow, maxDuration };
 }
 
 async function capacityOk(api, miner) {
@@ -546,7 +637,7 @@ async function runOne(api, pair, c, esc, label, opts = {}) {
         { role: "system", content: "Think carefully and answer thoroughly. Reason step by step and give a complete, detailed answer." },
         { role: "user", content: userText },
       ],
-      max_tokens: MAX_TOKENS,
+      max_tokens: maxTokensFor(c.slug),
     };
     const result = await Promise.race([
       sdk.runDirectSession({
@@ -557,11 +648,13 @@ async function runOne(api, pair, c, esc, label, opts = {}) {
         model: c.slug,
         chat,
         maxFlop: esc,
-        via: "force",
-        maxDurationSeconds: MAX_DURATION_SEC,
+        via: opts.via || "force",
+        ...(opts.indexerUrl ? { indexerUrl: opts.indexerUrl } : {}),
+        maxDurationSeconds: opts.maxDurationSec || MAX_DURATION_SEC,
         maxFeeMultiplierRaw: FEE_CEIL_RAW,
         onPrepared: async (intent) => {
           preparedId = idHex(intent.channelId);
+          addPending(preparedId, false, 0); // written down at once: if the job dies, the safety net hands it to recover
           console.log(`${label} channel prepared ${el()}:`, preparedId);
         },
         onVerified: async () => { verified = true; verifiedSecs = Math.round((Date.now() - t0) / 1000); console.log(`${label} reply verified ${el()}`); clearPatience(); if (opts.settleMs > 0) patienceTimers.push(setTimeout(() => abortFn(new Error("settle patience")), opts.settleMs)); },
@@ -584,6 +677,8 @@ async function runOne(api, pair, c, esc, label, opts = {}) {
       console.log(`${label} gave up waiting ${el()} (${msg}); channel ${cid0} is left for the refund at the end of the round`);
       return { ok: false, deferred: true, cid: cid0, verified, verifiedSecs, msg };
     }
+    // offer mode: no usable signed offer (used up, expired, ...): no channel was submitted, so this costs nothing and says nothing about the miner
+    if (!preparedId && /no channel was submitted|no live signed offer/i.test(msg)) return { ok: false, msg, noBlame: true, noCost: true };
     if (/fee multiplier .*exceeds ceiling/i.test(msg)) {
       // A network-wide condition (the fee multiplier is above the SDK's ceiling), not a miner problem.
       soft(`the chain fee multiplier is above the ceiling the SDK accepts (${msg.slice(msg.indexOf("chain fee multiplier"), msg.indexOf("chain fee multiplier") + 70)}); this is not the miner's fault, so no miner is marked as failed. Waiting, the next try is automatic.`);
@@ -667,6 +762,15 @@ async function main() {
   const pair = new Keyring({ type: "sr25519", ss58Format: 42 }).addFromMnemonic(phrase);
   console.log("Wallet address:", pair.address);
 
+  if (DRAIN_ONLY) {
+    const f = [];
+    await drainPending(pair, f);
+    const ids = [...new Set([...f, ...loadPending().map((x) => x.cid)])];
+    if (ids.length) console.log(`UNRESOLVED CHANNELS: ${ids.join(" ")}`); else console.log("DRAIN OK: no channel left");
+    savePending([]);
+    process.exit(0);
+  }
+
   const minSpend = parseFlop(process.env.MIN_FLOP || "0.5");
   const normalNeed = minSpend > MIN_ESCROW ? minSpend : MIN_ESCROW;
   const isLow = (free, fee) => (LOW_BELOW !== null ? free < LOW_BELOW : free < normalNeed + reserveFor(fee));
@@ -690,6 +794,14 @@ async function main() {
   REC_FEE = await refundFee(api, pair);
   console.log(`refund call fee now: ${REC_FEE === 0n ? "unknown (the open fee is used instead)" : fmt(REC_FEE) + " FLOP"} [${REC_NOTE}]; gas reserve: ${fmt(reserveFor(fee0))} FLOP`);
   if (fee0 === null) soft("cannot read the network open fee, so nothing is paid (the fee limit cannot be checked)");
+  {
+    // at a very high fee multiplier sessions mostly fail, and each failure costs the open fee plus the refund fee: wait instead of paying that
+    const mult0 = await multOf(api);
+    if (mult0 !== null) console.log(`fee multiplier now: ${mult0.toFixed(1)}x (ceiling ${MAX_MULT}x)`);
+    if (SEND && mult0 !== null && mult0 > MAX_MULT) {
+      soft(`the network fee multiplier is above the ceiling (${mult0.toFixed(1)}x > ${MAX_MULT}x; one failed session would cost about ${fmt(fee0 + REC_FEE)} FLOP); nothing is opened, waiting for a cheaper network`);
+    }
+  }
   const feeOk = fee0 <= MAX_FEE;
   if (!feeOk) {
     if (SEND) soft(`network open fee ${fmt(fee0)} FLOP is above the limit ${fmt(MAX_FEE)} FLOP; skipping`);
@@ -770,11 +882,16 @@ async function main() {
       for (const c of proven) bySlug[c.slug] = (bySlug[c.slug] || 0) + 1;
       console.log("ready miners by model (checked " + ranked.length + "): " + Object.entries(bySlug).sort((x, y) => sz({ slug: y[0] }) - sz({ slug: x[0] })).map(([k, v]) => `${k} x${v}`).join(", "));
     }
+    const good = proven.filter(fresh);
+    const rest = proven.filter((c) => !fresh(c));
     // the biggest model first: more compute per token = more G_n = more vouchers (14b beats 8b, 32b beats 14b)
     const sizeOf = (c) => { const m = String(c.slug || "").match(/(\d+(?:\.\d+)?)\s*b\b/i); return m ? Number(m[1]) : 0; };
-    // only the model size decides the order; same size: the better success ratio, then more paid sessions
-    const bySize = (x, y) => (sizeOf(y) - sizeOf(x)) || (Number(y.ratio || 0) - Number(x.ratio || 0)) || ((y.paid || 0) - (x.paid || 0));
-    list = [...proven].sort(bySize);
+    // same size: the miner with the better success ratio first. Fresh miners stay ahead of the others, but the others are sorted by size too
+    // (the explorer often gives no timestamps, so every miner counts as "not fresh").
+    // healthy miners (good success ratio and a real payment history) come first, the biggest model first among them; the rest only after them
+    const shaky = (c) => (Number(c.ratio || 0) >= HEALTHY_RATIO && Number(c.paid || 0) >= HEALTHY_MIN_PAID && !(c.recent10Bad > 0) ? 0 : 1); // no timeout or refund among its last 10 finished channels
+    const bySize = (x, y) => (shaky(x) - shaky(y)) || (sizeOf(y) - sizeOf(x)) || (Number(y.ratio || 0) - Number(x.ratio || 0)) || ((y.paid || 0) - (x.paid || 0));
+    list = [...good.sort(bySize), ...rest.sort(bySize)];
     const bad0 = loadBad();
     // Miners to avoid by hand: the AVOID_MINERS variable, addresses or their first 6+ characters, separated by commas or spaces.
     const avoid = (process.env.AVOID_MINERS || "").split(/[\s,]+/).filter((x) => x.length >= 6);
@@ -815,6 +932,7 @@ async function main() {
   const paid = [];      // { c, esc, m }
   let stuck = [];       // { cid, c, esc, verified, verifiedSecs }: channels left without an answer
   const unresolved = []; // left channels that could not be refunded
+  { const f = []; await drainPending(pair, f); for (const cid of f) unresolved.push({ cid }); } // channels kept by earlier passes
   let committed = 0n;   // escrow that is out of the wallet (paid or locked in a channel)
   let minerIdx = 0;
   let attempts = 0;
@@ -891,18 +1009,41 @@ async function main() {
       }
 
       // re-check that the miner still answers and is ready, right before paying
-      const again = await proof(c);
-      if (!again) { console.log(`skipping ${c.miner.slice(0, 8)}...: not ready any more (info-proof failed just now)`); continue; }
+      const again = await liveCheck(c);
+      if (!again) { console.log(`skipping ${c.miner.slice(0, 8)}...: not connected or not ready (live check failed just now)`); continue; }
       c.slug = again.slug;
+      let offerDur = 0;
+      if (OPEN_VIA === "offer") {
+        // the escrow is the one the miner's own offer asks (never more: in offer mode the whole escrow is what the miner can take)
+        const off = await fetchOffer(c);
+        if (!off) { console.log(`skipping ${c.miner.slice(0, 8)}...: no signed offer right now (busy or not taking sessions)`); continue; }
+        if (off.minEscrow > escrow) { console.log(`skipping ${c.miner.slice(0, 8)}...: its offer asks for ${fmt(off.minEscrow)} FLOP, above the ceiling ${fmt(escrow)} FLOP`); continue; }
+        if (free < off.minEscrow + reserve) { console.log(`skipping ${c.miner.slice(0, 8)}...: its offer asks for ${fmt(off.minEscrow)} FLOP and the wallet has ${fmt(free)} FLOP (fee reserve ${fmt(reserve)})`); continue; }
+        esc = off.minEscrow;
+        offerDur = off.maxDuration;
+      }
 
       attempts++;
-      console.log(`session ${attempts}: ${c.miner.slice(0, 8)}... at ${new URL(c.endpoint).hostname} (model ${c.slug}); open fee ${fmt(fee)} FLOP; escrow ${fmt(esc)} FLOP; ${partsLeft} part(s) left`);
+      console.log(`session ${attempts}: ${c.miner.slice(0, 8)}... at ${new URL(c.endpoint).hostname} (model ${c.slug}); open fee ${fmt(fee)} FLOP; escrow ${fmt(esc)} FLOP; via ${OPEN_VIA}; max tokens ${maxTokensFor(c.slug)}; ${partsLeft} part(s) left`);
       const multNow = await multOf(api);
       if (multNow !== null) console.log(`fee multiplier now: ${multNow.toFixed(1)}x (ceiling ${MAX_MULT}x)`);
-      const m = await runOne(api, pair, c, esc, `s${attempts}`, { patienceMs: PATIENCE_MS > 0 && modelSize(c.slug) >= BIG_MODEL_B ? Math.max(PATIENCE_MS, PATIENCE_BIG_MS) : PATIENCE_MS, settleMs: SETTLE_MS, defer });
+      const drops0 = wsDrops;
+      let m = null;
+      for (const ix of (OPEN_VIA === "offer" ? INDEXERS : [null])) {
+        m = await runOne(api, pair, c, esc, `s${attempts}`, {
+          patienceMs: PATIENCE_MS > 0 && modelSize(c.slug) >= BIG_MODEL_B ? Math.max(PATIENCE_MS, PATIENCE_BIG_MS) : PATIENCE_MS,
+          settleMs: SETTLE_MS, defer, via: OPEN_VIA, indexerUrl: ix,
+          maxDurationSec: offerDur ? Math.min(MAX_DURATION_SEC, offerDur) : MAX_DURATION_SEC,
+        });
+        if (!m.noCost) break;
+        console.log(`no usable offer through ${ix} (nothing was paid)`);
+      }
+      if (m.noCost) { attempts--; console.log(`no usable offer for ${c.miner.slice(0, 8)}... on any indexer; nothing was paid, next miner`); continue; }
 
+      const rpcDrop = wsDrops > drops0; // the websocket to the chain closed during this session
       const stormy = multNow !== null && multNow > 50; // many miners sign no offers above 50x, so a missing acknowledgement may not be their fault
       if (m.ok) {
+        try { if (m.result && m.result.channelId) dropPending(m.result.channelId); } catch {} // settled: nothing to refund
         if (m.verifiedSecs != null && m.verifiedSecs > SLOW_SECS) {
           markBad(c, "slow", m.verifiedSecs);
           console.log(`this miner needed ${m.verifiedSecs}s for the reply (more than ${SLOW_SECS}s): remembered as slow for ${SLOW_MS / 86400000} days`);
@@ -915,9 +1056,13 @@ async function main() {
       }
       if (m.deferred) {
         const bigM = modelSize(c.slug) >= BIG_MODEL_B;
-        markBad(c, (stormy || bigM) ? "fail" : "slow", m.verifiedSecs);
-        console.log(`remembering ${c.miner.slice(0, 8)}... as ${(stormy || bigM) ? "failed (a few hours)" : "slow"} (no answer in time)`);
-        tableScale = Math.max(0.25, tableScale * 0.75);
+        if (rpcDrop) {
+          console.log(`the RPC websocket dropped during this session: not remembering ${c.miner.slice(0, 8)}... as failed`);
+        } else {
+          markBad(c, (stormy || bigM) ? "fail" : "slow", m.verifiedSecs);
+          console.log(`remembering ${c.miner.slice(0, 8)}... as ${(stormy || bigM) ? "failed (a few hours)" : "slow"} (no answer in time)`);
+          tableScale = Math.max(TABLE_SCALE_MIN, tableScale * 0.75); // default 1: the prompt is never made smaller (a short prompt = few G_n)
+        }
         stuck.push({ cid: m.cid, c, esc, verified: !!m.verified, verifiedSecs: m.verifiedSecs });
         committed += esc;
         // the part is NOT done: the next miner takes it at once (up to MAX_ATTEMPTS miners); all left channels are refunded at the end
@@ -926,8 +1071,8 @@ async function main() {
         continue;
       }
       // a failure that left the FLOP in the wallet: the next miner takes the same part
-      if (m.noBlame) {
-        console.log("not remembering this miner as failed");
+      if (m.noBlame || rpcDrop) {
+        console.log("not remembering this miner as failed" + (rpcDrop ? " (the RPC websocket dropped)" : ""));
       } else {
         const slow = !stormy && ((m.verifiedSecs != null && m.verifiedSecs > SLOW_SECS) || /acknowledg/i.test(String(m.msg || "")));
         markBad(c, slow ? "slow" : "fail", m.verifiedSecs);
@@ -945,7 +1090,10 @@ async function main() {
       for (const sc of stuck) {
         const st = await channelName(sc.cid);
         const closed = st === "none" || (st && /Closed|Settled/i.test(st));
-        const r = closed ? "gone" : await selfRecover(pair, sc.cid, { maxWaitS: REFUND_MAX_WAIT_S });
+        const ro = { maxWaitS: NOWAIT ? 20 : REFUND_MAX_WAIT_S };
+        const r = closed ? "gone" : await selfRecover(pair, sc.cid, ro);
+        if (r !== "pending" || !NOWAIT) dropPending(sc.cid); // resolved here, or handed to recover below
+        if (r === "pending" && NOWAIT) { addPending(sc.cid, sc.verified, ro.waitS); console.log(`channel ${sc.cid} cannot be refunded yet; kept for the next pass (no waiting)`); continue; }
         if (r === "failed" || r === "pending") { unresolved.push(sc); console.log(r === "pending" ? `channel ${sc.cid} cannot be refunded yet; left for the recover workflow` : `channel ${sc.cid} could not be refunded`); continue; }
         if (r === "gone" && sc.verified) {
           paid.push({ c: sc.c, esc: sc.esc, m: { verifiedSecs: sc.verifiedSecs, result: { channelId: sc.cid, settleTx: "(settled after waiting)", reply: "(reply verified earlier)" } } });
@@ -974,9 +1122,10 @@ async function main() {
     console.log("reply:", String((p.m.result && p.m.result.reply) || "").slice(0, 120).replace(/\s+/g, " "));
   }
   if (paid.length) console.log(`spent FLOP in this run: ${fmt(total)} in ${paid.length} session(s)`);
-  if (unresolved.length) {
+  if (unresolved.length || (!NOWAIT && loadPending().length)) {
     // the refund inside this run did not finish (any reason): close here, the workflow hands each channel to the recover workflow
-    const ids = unresolved.map((x) => x.cid);
+    const ids = [...new Set([...unresolved.map((x) => x.cid), ...(NOWAIT ? [] : loadPending().map((x) => x.cid))])];
+    if (!NOWAIT) savePending([]);
     console.log(`UNRESOLVED CHANNELS: ${ids.join(" ")}`);
     console.log("closing this run; the recover workflow takes these channels and the next spend run starts");
   }
