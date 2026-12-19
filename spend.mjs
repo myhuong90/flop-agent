@@ -30,6 +30,10 @@ import * as sdk from "@flop-labs/sdk";
 const GENESIS = "0x918abd58fb16306b30ef3886514cfaebffecb4de43e82b6f8ec4795c43cfd800";
 const RPC_HTTP = "https://testnet.flop.network/";
 const RPC_WS = "wss://testnet.flop.network";
+// Public RPCs (same Testnet, the genesis is checked on every connection). The first is the main one; after a dropped websocket the next connections use the next one.
+const RPC_LIST = String(process.env.RPC_URLS || "wss://testnet.flop.network,wss://flop-testnet-rpc.publicnode.com").split(",").map((x) => x.trim()).filter(Boolean);
+let rpcIdx = 0;
+const rpcNow = () => RPC_LIST[rpcIdx % RPC_LIST.length];
 const EXPLORER = "https://testnet.flopscan.io/api/miners/";
 const STATE_FILE = ".spend-state.json";
 const SEND = process.env.SEND === "true";
@@ -216,7 +220,9 @@ const MAX_TOKENS_FIXED = process.env.MAX_TOKENS ? Math.max(64, Math.floor(Number
 // default: 4096 tokens for models under the big-model size, 2048 for the big ones (they are slower and a miner's turn deadline is about 60 s)
 function maxTokensFor(slug) { return MAX_TOKENS_FIXED || (modelSize(slug) >= BIG_MODEL_B ? 2048 : 4096); }
 // How the channel is opened: "offer" = the miner's own signed offer (it agreed before anything is paid; no PendingAck wait), "force" = the old force-open.
-const OPEN_VIA = String(process.env.OPEN_VIA || "offer").toLowerCase() === "force" ? "force" : "offer";
+// Default "force": the SDK refuses offer mode together with this agent's recovery hook (onPrepared), and without that hook a failed session could leave a channel nobody can find to refund.
+// "offer" stays available (OPEN_VIA=offer); if the SDK refuses it, the job falls back to force by itself.
+const OPEN_VIA = String(process.env.OPEN_VIA || "force").toLowerCase() === "offer" ? "offer" : "force";
 // Offer indexers, tried in this order when one has no usable offer (that costs nothing: no channel is submitted)
 let OFFER_OFF = false; // set when the SDK refuses offer mode with this agent's options: every later session uses force (remembered for the job in a file)
 try { if (readFileSync(".offer-off", "utf8")) OFFER_OFF = true; } catch {}
@@ -253,7 +259,7 @@ const LOW_BELOW = process.env.LOW_BALANCE_BELOW ? parseFlop(process.env.LOW_BALA
 const LOW_MIN = parseFlop((process.env.LOW_MIN_ESCROW || "0.8").trim()); // smallest escrow worth opening in this mode
 
 async function connect() {
-  const provider = new WsProvider(RPC_WS, 2500, {}, 20000);
+  const provider = new WsProvider(rpcNow(), 2500, {}, 20000);
   provider.on("disconnected", () => { wsDrops++; });
   let timer;
   try {
@@ -276,6 +282,7 @@ async function freshApi(old) {
       return a;
     } catch (e) {
       console.log("connect failed:", String(e && e.message ? e.message : e).slice(0, 120));
+      if (RPC_LIST.length > 1) { rpcIdx++; console.log(`trying ${rpcNow()} next`); }
       await sleep(5000);
     }
   }
@@ -957,13 +964,14 @@ async function main() {
   for (let round = 1; round <= SPLIT_ROUNDS && parts > 0; round++) {
     console.log(`=== round ${round}: up to ${parts} session(s) with different miners`);
     let partsLeft = parts;
+    let needFresh = false;
     while (partsLeft > 0) {
       if (attempts >= MAX_ATTEMPTS) { console.log("attempt limit reached"); break; }
       if (Date.now() - T0 > BUDGET_MS) { console.log("time budget used; not starting another miner"); break; }
       if (minerIdx >= list.length) { console.log("no more miners to try"); break; }
       const c = list[minerIdx++];
       // a fresh connection for every miner: the public RPC sometimes drops long-lived sockets
-      api = await freshApi(api);
+      if (!api || !api.isConnected || needFresh) { api = await freshApi(api); needFresh = false; } // only after a session (or a dropped socket) a new connection; candidates that are just skipped share one
       if (!api) { console.log("no websocket right now; trying the next miner later"); await sleep(10000); continue; }
       const spec = api.runtimeVersion.specVersion.toNumber();
       const supported = sdk.SUPPORTED_SPEC_VERSIONS;
@@ -1052,6 +1060,7 @@ async function main() {
         if (!m.noCost || m.needForce) break;
         console.log(`no usable offer through ${ix} (nothing was paid)`);
       }
+      needFresh = true; // a session used this connection
       if (m.needForce) {
         OFFER_OFF = true;
         try { writeFileSync(".offer-off", "1"); } catch {}
@@ -1062,6 +1071,7 @@ async function main() {
       if (m.noCost) { attempts--; console.log(`no usable offer for ${c.miner.slice(0, 8)}... on any indexer; nothing was paid, next miner`); continue; }
 
       const rpcDrop = wsDrops > drops0; // the websocket to the chain closed during this session
+      if (rpcDrop && RPC_LIST.length > 1) { rpcIdx++; console.log(`the RPC websocket dropped: the next connections use ${rpcNow()}`); }
       const stormy = multNow !== null && multNow > 50; // many miners sign no offers above 50x, so a missing acknowledgement may not be their fault
       if (m.ok) {
         try { if (m.result && m.result.channelId) dropPending(m.result.channelId); } catch {} // settled: nothing to refund
