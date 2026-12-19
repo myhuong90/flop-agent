@@ -218,6 +218,8 @@ function maxTokensFor(slug) { return MAX_TOKENS_FIXED || (modelSize(slug) >= BIG
 // How the channel is opened: "offer" = the miner's own signed offer (it agreed before anything is paid; no PendingAck wait), "force" = the old force-open.
 const OPEN_VIA = String(process.env.OPEN_VIA || "offer").toLowerCase() === "force" ? "force" : "offer";
 // Offer indexers, tried in this order when one has no usable offer (that costs nothing: no channel is submitted)
+let OFFER_OFF = false; // set when the SDK refuses offer mode with this agent's options: every later session uses force (remembered for the job in a file)
+try { if (readFileSync(".offer-off", "utf8")) OFFER_OFF = true; } catch {}
 const INDEXERS = String(process.env.INDEXER_URLS || "https://flopmesh.com,https://mailbox.testnet.flop.network,https://flop.tensormesh.app").split(",").map((x) => x.trim()).filter(Boolean);
 const BURN_MAX = parseFlop((process.env.BURN_MAX || "3").trim()); // most FLOP a run may lose to failed attempts
 const REFUND_FEE_MIN = MAX_FEE + MAX_FEE / 4n; // free FLOP needed for one refund call
@@ -655,7 +657,7 @@ async function runOne(api, pair, c, esc, label, opts = {}) {
         maxFlop: esc,
         via: opts.via || "force",
         ...(opts.indexerUrl ? { indexerUrl: opts.indexerUrl } : {}),
-        maxDurationSeconds: opts.maxDurationSec || MAX_DURATION_SEC,
+        ...((opts.via || "force") === "force" ? { maxDurationSeconds: opts.maxDurationSec || MAX_DURATION_SEC } : {}), // offer mode: the lock is the offer's own window
         maxFeeMultiplierRaw: FEE_CEIL_RAW,
         onPrepared: async (intent) => {
           preparedId = idHex(intent.channelId);
@@ -682,6 +684,7 @@ async function runOne(api, pair, c, esc, label, opts = {}) {
       console.log(`${label} gave up waiting ${el()} (${msg}); channel ${cid0} is left for the refund at the end of the round`);
       return { ok: false, deferred: true, cid: cid0, verified, verifiedSecs, msg };
     }
+    if (!preparedId && /durable direct sessions require via=force/i.test(msg)) return { ok: false, msg, noBlame: true, noCost: true, needForce: true };
     // offer mode: no usable signed offer (used up, expired, ...): no channel was submitted, so this costs nothing and says nothing about the miner
     if (!preparedId && /no channel was submitted|no live signed offer/i.test(msg)) return { ok: false, msg, noBlame: true, noCost: true };
     if (/fee multiplier .*exceeds ceiling/i.test(msg)) {
@@ -1018,9 +1021,9 @@ async function main() {
       if (!again) { console.log(`skipping ${c.miner.slice(0, 8)}...: not connected or not ready (live check failed just now)`); continue; }
       c.slug = again.slug;
       let offerDur = 0;
-      let useVia = OPEN_VIA;
+      let useVia = OFFER_OFF ? "force" : OPEN_VIA;
       let off = null;
-      if (OPEN_VIA === "offer") {
+      if (useVia === "offer") {
         // the escrow is the one the miner's own offer asks (never more: in offer mode the whole escrow is what the miner can take)
         const fo = await fetchOffer(c);
         if (!fo.offer && fo.unparsable) { console.log(`${c.miner.slice(0, 8)}...: its offer answer cannot be read (${fo.reason}); this session is opened with force instead`); useVia = "force"; }
@@ -1046,8 +1049,15 @@ async function main() {
           settleMs: SETTLE_MS, defer, via: useVia, indexerUrl: ix,
           maxDurationSec: offerDur ? Math.min(MAX_DURATION_SEC, offerDur) : MAX_DURATION_SEC,
         });
-        if (!m.noCost) break;
+        if (!m.noCost || m.needForce) break;
         console.log(`no usable offer through ${ix} (nothing was paid)`);
+      }
+      if (m.needForce) {
+        OFFER_OFF = true;
+        try { writeFileSync(".offer-off", "1"); } catch {}
+        attempts--;
+        console.log("the SDK refuses offer mode with this agent's options (" + String(m.msg).slice(0, 80) + "); nothing was paid, every session of this job now opens with force");
+        continue;
       }
       if (m.noCost) { attempts--; console.log(`no usable offer for ${c.miner.slice(0, 8)}... on any indexer; nothing was paid, next miner`); continue; }
 
