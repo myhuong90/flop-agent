@@ -905,7 +905,9 @@ async function main() {
     // (the explorer often gives no timestamps, so every miner counts as "not fresh").
     // healthy miners (good success ratio and a real payment history) come first, the biggest model first among them; the rest only after them
     const shaky = (c) => (Number(c.ratio || 0) >= HEALTHY_RATIO && Number(c.paid || 0) >= HEALTHY_MIN_PAID && !(c.recent10Bad > 0) ? 0 : 1); // no timeout or refund among its last 10 finished channels
-    const bySize = (x, y) => (shaky(x) - shaky(y)) || (sizeOf(y) - sizeOf(x)) || (Number(y.ratio || 0) - Number(x.ratio || 0)) || ((y.paid || 0) - (x.paid || 0));
+    // big models (30b and up) come after the smaller healthy ones: in practice they answer much less often (set BIG_LAST=0 to put them first again)
+    const bigK = (c) => (String(process.env.BIG_LAST || "1") !== "0" && sizeOf(c) >= BIG_MODEL_B ? 1 : 0);
+    const bySize = (x, y) => (shaky(x) - shaky(y)) || (bigK(x) - bigK(y)) || (sizeOf(y) - sizeOf(x)) || (Number(y.ratio || 0) - Number(x.ratio || 0)) || ((y.paid || 0) - (x.paid || 0));
     list = [...good.sort(bySize), ...rest.sort(bySize)];
     const bad0 = loadBad();
     // Miners to avoid by hand: the AVOID_MINERS variable, addresses or their first 6+ characters, separated by commas or spaces.
