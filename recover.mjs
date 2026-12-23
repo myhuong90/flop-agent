@@ -4,6 +4,7 @@
 //   AGENT_WALLET_SEED  the wallet that opened the channel (an Actions secret)
 //   CHANNEL            the channel id, 0x followed by 64 hex characters
 //   SEND               "true" = send the refund call, anything else = only read and report
+//   RPC_URLS           optional, comma separated websocket endpoints (default: the public Testnet RPC and a backup)
 //
 // What it does:
 //   - reads the channel from finalized storage and prints it
@@ -13,14 +14,22 @@
 //   - Settling: calls finalize
 //   - refuses to touch a channel that belongs to another wallet
 //   - checks that the wallet can pay the network fee before it sends anything
+//
+// Output lines the workflow looks for (exit code 0 for these):
+//   RECOVERED: ...            the refund call finalized
+//   CHANNEL ALREADY CLOSED    nothing left to do
+//   CHANNEL NOT FOUND         no such channel in finalized storage
+// Anything else ends with "STOP: ..." and exit code 1.
 import { ApiPromise, WsProvider } from "@polkadot/api";
 import { Keyring } from "@polkadot/keyring";
 import { cryptoWaitReady, mnemonicValidate } from "@polkadot/util-crypto";
 
 const GENESIS = "0x918abd58fb16306b30ef3886514cfaebffecb4de43e82b6f8ec4795c43cfd800";
-const RPC_WS = "wss://testnet.flop.network";
+const RPC_LIST = String(process.env.RPC_URLS || "wss://testnet.flop.network,wss://flop-testnet.api.onfinality.io/public-ws,wss://flop-testnet-rpc.publicnode.com")
+  .split(",").map((x) => x.trim()).filter(Boolean);
+let rpcIdx = 0;
 const SEND = process.env.SEND === "true";
-const MAX_ROUNDS = 5; // each round may wait up to 25 minutes for a deadline
+const MAX_ROUNDS = 6; // each round may wait up to 25 minutes for a deadline
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const num = (s) => Number(String(s ?? "").replace(/,/g, ""));
@@ -28,23 +37,27 @@ const fmt = (w) => (Number(w / 10_000_000_000_000n) / 100000).toFixed(5);
 const stop = (m) => { console.error("STOP: " + m); process.exit(1); };
 
 async function connect() {
-  const provider = new WsProvider(RPC_WS, 2500, {}, 20000);
+  const url = RPC_LIST[rpcIdx % RPC_LIST.length];
+  const provider = new WsProvider(url, 2500, {}, 20000);
   let timer;
   try {
     return await Promise.race([
       ApiPromise.create({ provider }),
       new Promise((_, rej) => { timer = setTimeout(() => rej(new Error("websocket connect timeout")), 60000); }),
     ]);
+  } catch (e) {
+    try { await provider.disconnect(); } catch {}
+    throw e;
   } finally {
     clearTimeout(timer);
   }
 }
 
-// A fresh connection, retried a few times (the public RPC is sometimes busy).
+// A fresh connection, retried a few times (the public RPC is sometimes busy). A failed attempt moves on to the next endpoint.
 async function freshApi(old) {
   try { if (old) await old.disconnect(); } catch {}
   let last = "";
-  for (let k = 0; k < 4; k++) {
+  for (let k = 0; k < 5; k++) {
     try {
       const a = await connect();
       if (a.genesisHash.toHex() !== GENESIS) { await a.disconnect(); stop("connected chain is not the Testnet this script expects"); }
@@ -52,10 +65,27 @@ async function freshApi(old) {
     } catch (e) {
       last = String(e && e.message ? e.message : e).slice(0, 120);
       console.log("connect failed:", last);
-      await sleep(15000);
+      if (RPC_LIST.length > 1) { rpcIdx++; console.log(`trying ${RPC_LIST[rpcIdx % RPC_LIST.length]} next`); }
+      await sleep(10000);
     }
   }
   stop("the RPC does not answer right now (" + last + "); try again in a few minutes");
+}
+
+// Average seconds per block over the last blocks (the chain's block time moves between about 1.3 and 2.5 seconds).
+async function blockSecs(api, finalized) {
+  try {
+    const back = Math.min(60, finalized - 1);
+    if (back < 5) return 2.5;
+    const h1 = await api.rpc.chain.getBlockHash(finalized);
+    const h0 = await api.rpc.chain.getBlockHash(finalized - back);
+    const t1 = (await (await api.at(h1)).query.timestamp.now()).toNumber();
+    const t0 = (await (await api.at(h0)).query.timestamp.now()).toNumber();
+    const s = (t1 - t0) / 1000 / back;
+    return s > 0.2 && s < 20 ? s : 2.5;
+  } catch {
+    return 2.5;
+  }
 }
 
 function stateName(human) {
@@ -116,13 +146,15 @@ async function main() {
     console.log(`state: ${name}; the refund call is ${call}${deadline ? `, allowed after block ${deadline}` : ""}`);
 
     if (deadline && finalized <= deadline) {
-      const waitS = Math.min(Math.ceil((deadline - finalized) * 1.1) + 20, 1500);
+      const secs = await blockSecs(api, finalized);
+      const needS = Math.ceil((deadline - finalized) * secs * 1.1) + 20;
+      const waitS = Math.min(needS, 1500);
       if (!SEND) {
-        console.log(`READ ONLY: it is too early to refund; about ${Math.ceil((deadline - finalized) * 1.1)}s remain (blocks come about once per second). Run again with SEND=true after that.`);
+        console.log(`READ ONLY: it is too early to refund; about ${needS}s remain (about ${secs.toFixed(2)}s per block, ${deadline - finalized} blocks to go). Run again with SEND=true after that.`);
         await api.disconnect();
         return;
       }
-      console.log(`too early: waiting ${waitS}s for block ${deadline} before calling ${call}`);
+      console.log(`too early: waiting ${waitS}s (about ${secs.toFixed(2)}s per block, ${deadline - finalized} blocks to go) for block ${deadline} before calling ${call}`);
       await api.disconnect();
       api = null;
       await sleep(waitS * 1000);
@@ -175,4 +207,4 @@ async function main() {
   stop("the channel was still not ready after all the rounds; run this workflow again later");
 }
 
-main().catch((e) => stop(String(e && e.message ? e.message : e)));
+main().then(() => process.exit(0)).catch((e) => stop(String(e && e.message ? e.message : e)));
