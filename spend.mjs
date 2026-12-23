@@ -31,7 +31,7 @@ const GENESIS = "0x918abd58fb16306b30ef3886514cfaebffecb4de43e82b6f8ec4795c43cfd
 const RPC_HTTP = "https://testnet.flop.network/";
 const RPC_WS = "wss://testnet.flop.network";
 // Public RPCs (same Testnet, the genesis is checked on every connection). The first is the main one; after a dropped websocket the next connections use the next one.
-const RPC_LIST = String(process.env.RPC_URLS || "wss://testnet.flop.network,wss://flop-testnet-rpc.publicnode.com").split(",").map((x) => x.trim()).filter(Boolean);
+const RPC_LIST = String(process.env.RPC_URLS || "wss://testnet.flop.network,wss://flop-testnet.api.onfinality.io/public-ws,wss://flop-testnet-rpc.publicnode.com").split(",").map((x) => x.trim()).filter(Boolean);
 let rpcIdx = 0;
 const rpcNow = () => RPC_LIST[rpcIdx % RPC_LIST.length];
 const EXPLORER = "https://testnet.flopscan.io/api/miners/";
@@ -259,7 +259,9 @@ const LOW_BELOW = process.env.LOW_BALANCE_BELOW ? parseFlop(process.env.LOW_BALA
 const LOW_MIN = parseFlop((process.env.LOW_MIN_ESCROW || "0.8").trim()); // smallest escrow worth opening in this mode
 
 async function connect() {
-  const provider = new WsProvider(rpcNow(), 2500, {}, 20000);
+  // one provider that knows every endpoint: after a drop the library reconnects to the next one by itself
+  const start = rpcIdx % RPC_LIST.length;
+  const provider = new WsProvider(RPC_LIST.length > 1 ? [...RPC_LIST.slice(start), ...RPC_LIST.slice(0, start)] : RPC_LIST[0], 2500, {}, 20000);
   provider.on("disconnected", () => { wsDrops++; });
   let timer;
   try {
@@ -950,6 +952,15 @@ async function main() {
   let stuck = [];       // { cid, c, esc, verified, verifiedSecs }: channels left without an answer
   const unresolved = []; // left channels that could not be refunded
   { const f = []; await drainPending(pair, f); for (const cid of f) unresolved.push({ cid }); } // channels kept by earlier passes
+  // Multi-turn mode: only rank the miners (checks, balance and refunds above are done); multi.mjs walks the list and opens the session.
+  if (process.env.CANDIDATES_ONLY === "1") {
+    const out = list.slice(0, 30).map((c) => ({ miner: c.miner, endpoint: c.endpoint, model: c.slug, ratio: Number(c.ratio || 0), paid: c.paid || 0, recent10Bad: c.recent10Bad || 0 }));
+    writeFileSync(".candidates.json", JSON.stringify(out));
+    if (unresolved.length) console.log(`UNRESOLVED CHANNELS: ${[...new Set(unresolved.map((x) => x.cid))].join(" ")}`);
+    console.log(`CANDIDATES OK ${out.length}`);
+    await api.disconnect();
+    process.exit(0);
+  }
   let committed = 0n;   // escrow that is out of the wallet (paid or locked in a channel)
   let minerIdx = 0;
   let attempts = 0;
@@ -967,6 +978,7 @@ async function main() {
     console.log(`=== round ${round}: up to ${parts} session(s) with different miners`);
     let partsLeft = parts;
     let needFresh = false;
+    const fullMiners = new Set();
     while (partsLeft > 0) {
       if (attempts >= MAX_ATTEMPTS) { console.log("attempt limit reached"); break; }
       if (Date.now() - T0 > BUDGET_MS) { console.log("time budget used; not starting another miner"); break; }
@@ -993,7 +1005,8 @@ async function main() {
         console.log(`skipping ${c.miner.slice(0, 8)}...: miner fee balance ${fmt(mfree)} FLOP is below ${fmt(minerNeed)}`);
         continue;
       }
-      if (!(await capacityOk(api, c.miner))) continue;
+      if (fullMiners.has(c.miner)) continue; // same miner address on another endpoint: already known to be full in this pass
+      if (!(await capacityOk(api, c.miner))) { fullMiners.add(c.miner); continue; }
 
       const free = await freeOf(api, pair.address);
       const lost = startFree > free + committed ? startFree - free - committed : 0n;
@@ -1151,6 +1164,16 @@ async function main() {
     console.log("miner:", p.c.miner);
     console.log("spent FLOP:", fmt(p.esc));
     console.log("channel:", idHex(p.m.result.channelId));
+    // what the SDK reports about this session (G_n, tokens, price ... whatever it holds), to compare sessions with each other
+    try {
+      const r = p.m.result || {};
+      for (const [k, v] of Object.entries(r)) {
+        if (/reply|channelId|settleTx/i.test(k)) continue;
+        const txt = JSON.stringify(v, (kk, vv) => (typeof vv === "bigint" ? vv.toString() : vv));
+        if (txt && txt.length <= 240) console.log(`result.${k}: ${txt}`);
+        else if (txt) console.log(`result.${k}: (${txt.length} characters)`);
+      }
+    } catch {}
     console.log("settleTx:", String((p.m.result && p.m.result.settleTx) || ""));
     console.log("reply:", String((p.m.result && p.m.result.reply) || "").slice(0, 120).replace(/\s+/g, " "));
   }
