@@ -67,7 +67,7 @@ patch("multi.mjs", [
   ["rep = await guard(session.close());",
    "for (let k = 0; ; k++) { try { await waitConnected(api, 120000); rep = await guard(session.close()); break; } catch (e) { if (k >= 40 || (k >= 5 && classify(e && e.message ? e.message : e) !== \"connectivity\")) throw e; console.log(\"close failed, trying again in 20s\"); await sleep(20000); } }"],
   // bỏ RPC OnFinality (chặn "Too Many Requests"), và coi lỗi đó là lỗi kết nối để thử lại
-  ["wss://testnet.flop.network,wss://flop-testnet.api.onfinality.io/public-ws,wss://flop-testnet-rpc.publicnode.com", "wss://testnet.flop.network,wss://flop-testnet-rpc.publicnode.com,wss://flop-testnet-rpc.rubynodes.io,wss://flop-test.corenodehq.xyz,wss://flop.rpc.testnet.cumulo.me"],
+  ["wss://testnet.flop.network,wss://flop-testnet.api.onfinality.io/public-ws,wss://flop-testnet-rpc.publicnode.com", "wss://flop-testnet-rpc.publicnode.com,wss://flop-testnet-rpc.rubynodes.io,wss://flop-test.corenodehq.xyz,wss://flop.rpc.testnet.cumulo.me,wss://testnet.flop.network"],
   ["429)\\b|fetch failed", "429)\\b|Too Many Requests|fetch failed"],
   // không tạm dừng nữa: nối lại rồi đóng channel để chốt các lượt đã verify
   ["const guard = (p) => Promise.race(", "const guard = (p) => live.settling ? p : Promise.race("],
@@ -106,4 +106,7 @@ async function pickRpcs() {
 }
 async function connectApi() {
   await pickRpcs();`],
+  // MIN_OFFER_FLOP: bỏ qua miner có escrow tối thiểu thấp hơn mức này
+  ["if (!resuming && offer && offer.maxTurns > 0 && offer.maxTurns < TURNS) {",
+   "if (!resuming && offer && num(env.MIN_OFFER_FLOP, 0) > 0 && offer.minEscrow < flopToPlanck(num(env.MIN_OFFER_FLOP, 0))) return skip(`its minimum escrow ${fmtFlop(offer.minEscrow)} FLOP is below MIN_OFFER_FLOP`);\n  if (!resuming && offer && offer.maxTurns > 0 && offer.maxTurns < TURNS) {"],
 ]);
