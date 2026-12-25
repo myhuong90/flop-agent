@@ -37,6 +37,7 @@ jobs:
           AGENT_WALLET_SEED: ${{ secrets.AGENT_WALLET_SEED }}
           LIST: ${{ inputs.channel }}
           SEND: ${{ inputs.send }}
+          RPC_URLS: wss://flop-testnet-rpc.publicnode.com
         run: |
           failed=0
           for ch in $(printf '%s' "$LIST" | grep -oE '0x[0-9a-fA-F]{64}' | sort -u); do
