@@ -13,7 +13,8 @@
 //   - Open: waits for the channel's end (opened block + maxDuration), then calls timeout
 //   - Settling: calls finalize
 //   - refuses to touch a channel that belongs to another wallet
-//   - checks that the wallet can pay the network fee before it sends anything
+//   - checks that the wallet can pay the network fee and tip before it sends anything
+//   - sends with the on-chain nonce and a tip, so it can replace a stuck transaction
 //
 // Output lines the workflow looks for (exit code 0 for these):
 //   RECOVERED: ...            the refund call finalized
@@ -30,6 +31,7 @@ const RPC_LIST = String(process.env.RPC_URLS || "wss://testnet.flop.network,wss:
 let rpcIdx = 0;
 const SEND = process.env.SEND === "true";
 const MAX_ROUNDS = 6; // each round may wait up to 25 minutes for a deadline
+const TIP = 10n ** 17n; // 0.1 FLOP
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const num = (s) => Number(String(s ?? "").replace(/,/g, ""));
@@ -167,16 +169,21 @@ async function main() {
     const fee = info.partialFee.toBigInt();
     const free = (await api.query.system.account(pair.address)).data.free.toBigInt();
     console.log(`network fee about ${fmt(fee)} FLOP; free balance ${fmt(free)} FLOP`);
-    if (free < fee + fee / 4n) { await api.disconnect(); stop("not enough free FLOP to pay the fee for the refund call; add FLOP to the wallet first"); }
+    if (free < fee + fee / 4n + TIP) { await api.disconnect(); stop("not enough free FLOP to pay the fee and tip for the refund call; add FLOP to the wallet first"); }
     if (!SEND) {
       console.log(`READ ONLY: the channel allows ${call} now. Run again with SEND=true to send it.`);
       await api.disconnect();
       return;
     }
 
+    const nonce = (await api.query.system.account(pair.address)).nonce.toNumber();
+    const next = (await api.rpc.system.accountNextIndex(pair.address)).toNumber();
+    console.log(`nonce on-chain: ${nonce}, next: ${next}, tip: ${fmt(TIP)} FLOP`);
+
     await Promise.race([
       new Promise((resolve, reject) => {
-        tx.signAndSend(pair, ({ status, dispatchError }) => {
+        tx.signAndSend(pair, { nonce, tip: TIP }, ({ status, dispatchError }) => {
+          console.log("tx status:", status.type);
           if (dispatchError) {
             let msg = String(dispatchError);
             if (dispatchError.isModule) {
@@ -186,6 +193,8 @@ async function main() {
             reject(new Error(msg));
           } else if (status.isFinalized) {
             resolve(status.asFinalized.toHex());
+          } else if (status.isInvalid || status.isDropped || status.isUsurped) {
+            reject(new Error(`transaction ${status.type}`));
           }
         }).catch(reject);
       }),
