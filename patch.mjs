@@ -225,3 +225,10 @@ patch("multi.mjs", [
   ['SKIP_HOST: host } });',
    'SKIP_HOST: host, HOME: process.cwd() + "/.flop-journal-b/home", MULTI_HUNT_SEC: "1800" } });'],
 ]);
+  ['SKIP_HOST: host } });',
+   'SKIP_HOST: host, HOME: process.cwd() + "/.flop-journal-b/home", MULTI_HUNT_SEC: "1800" } });'],
+]);                  // <- dòng cuối hiện tại
+
+patch("multi.mjs", [ // <- dán đoạn mới bắt đầu từ đây
+  ...
+]);
